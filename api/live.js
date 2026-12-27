@@ -191,6 +191,11 @@ const isLight=d=>typeof d?.type==="string" && /^devices\.types\.light(?:\.|$)/.t
 const cleanName=(x,max=70)=>typeof x==="string"?x.replace(/[\r\n\t<>]/g," ").trim().slice(0,max):"";
 function homeIntent(question) {
   const q=normalizeHome(question);
+  // Help is intentionally checked before all action patterns; a question never changes a device.
+  if(/^(?:как|какую команду|что сказать|напомни|подскажи)[а-я\s-]*?(?:елк[а-я]*|новогодн[а-я]* настроение)[а-я\s-]*$/.test(q))return {type:"help_tree"};
+  if(/^(?:помощь|что ты умеешь|какие команды ты знаешь|какие команды|список команд|покажи команды|напомни команды)$/.test(q))return {type:"help_general"};
+  if(/^(?:запусти|включи|активируй|создай|добавь) новогоднее настроение$|^новогоднее настроение(?: включаем| старт)?$|^праздник начинается$|^да будет праздник$/.test(q))return {type:"festive",on:true};
+  if(/^(?:выключи|заверши|останови|отключи|погаси) новогоднее настроение$|^новогоднее настроение(?: выключаем| выключи| отдыхает| стоп)$|^праздник (?:окончен|закончен|закончился)$/.test(q))return {type:"festive",on:false};
   if(/^(?:покажи |назови |перечисли )?(?:список |все )?(?:(?:подключенные |умные )?устройства(?: умного дома| в доме| дома)?|список умного дома)$/.test(q) ||
      /^(?:какие|какими)\s+(?:умные|умными)?\s*устройств[а-я]*\s+(?:у меня|ты|есть|подключен|доступн|можешь)[а-я\s-]*$/.test(q))return {type:"inventory"};
   if(/^(?:список|назови|перечисли|какие есть)\s+(?:доступных\s+)?сценари[а-я]*$/.test(q))return {type:"scenes"};
@@ -248,6 +253,8 @@ function exactLight(info,target) {
   return {match:matches[0]};
 }
 async function answerHome(intent,info) {
+  if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
+  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы, сообщаю погоду в Балашихе и Москве и даю советы по одежде. Для умного дома скажите: список устройств, состояние освещения или протокол света, активация, название светильника. Для ёлки: запусти новогоднее настроение. Чтобы её выключить: праздник окончен. Если забудете, спросите: как включить ёлку?";
   if(intent.type==="inventory") return homeInventory(info);
   if(intent.type==="scenes"){
     const scenes=(Array.isArray(info.scenarios)?info.scenarios:[]).filter(s=>s.is_active===true && s.name!==SCENARIO && s.name!=="Тест Джарвиса").map(s=>cleanName(s.name)).filter(Boolean);
