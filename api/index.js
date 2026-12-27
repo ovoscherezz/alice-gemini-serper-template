@@ -788,7 +788,8 @@ async function askGemini(
   text,
   history,
   searchContext,
-  timeoutMs
+  timeoutMs,
+  options = {}
 ) {
   const key = process.env.GEMINI_API_KEY;
 
@@ -826,14 +827,16 @@ async function askGemini(
     parts: [{ text: prompt }]
   });
 
+  const extended=options.extended===true;
+  const deep=extended&&options.deep===true;
   const generationConfig = {
     temperature: 0.4,
-    maxOutputTokens: 512
+    maxOutputTokens: deep ? 1536 : extended ? 1024 : 512
   };
 
-  const thinkingLevel = String(
-    process.env.GEMINI_THINKING_LEVEL || "low"
-  ).toLowerCase();
+  const configuredThinking=String(process.env.GEMINI_THINKING_LEVEL || "low").toLowerCase();
+  const thinkingLevel=deep&&/^gemini-3\.(?:5-flash-lite|6-flash|1-flash-lite)(?:$|-)/.test(model)?"medium":configuredThinking;
+  if(extended)console.log("Gemini extended request:",deep?"deep":"standard","thinking:",thinkingLevel);
 
   if (
     /^gemini-3(?:[.-]|$)/.test(model) &&
@@ -860,13 +863,13 @@ async function askGemini(
         },
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
+            parts: [{ text: SYSTEM_PROMPT+(extended&&options.detail===true?" Для этого запроса правило обычных 1–3 предложений не действует: дай обстоятельный, плотный ответ в 4–6 предложениях, не больше 900 символов, с причинами, важными нюансами и конкретным примером, если он полезен.":"") }]
           },
           contents,
           generationConfig
         })
       },
-      Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
+      Math.min(extended ? 10000 : GEMINI_TIMEOUT_MS, timeoutMs)
     );
   } finally {
     console.log(
@@ -914,7 +917,7 @@ async function askGemini(
 
   const answer = (candidate?.content?.parts || [])
     .map(part =>
-      typeof part.text === "string"
+      part.thought !== true && typeof part.text === "string"
         ? part.text
         : ""
     )
