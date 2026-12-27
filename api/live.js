@@ -5,6 +5,10 @@ import legacy, { aliceResponse, fitAliceText, askGemini, generateFishAudio, uplo
 const SKILL = "4156690f-a047-4dcc-970b-743994f7f3a1";
 const SCENARIO = "Ответ Джарвиса";
 const TTL = 120000;
+const ACK_NAME = "jarvis-ack-v1.mp3";
+const ACK_TEXT = "Одну секунду, сэр.";
+const validSoundId = id => typeof id === "string" && /^[a-zA-Z0-9-]{10,100}$/.test(id);
+const soundTts = id => `<speaker audio="dialogs-upload/${SKILL}/${id}.opus">`;
 const IOT = "https://api.iot.yandex.net/v1.0";
 const DIALOG = "https://dialogs.yandex.net/api/v1/skills/" + SKILL + "/sounds";
 
@@ -55,7 +59,29 @@ async function soundList(timeout=2700) {
   const x = await json(DIALOG,{headers:{Authorization:"OAuth "+process.env.YANDEX_OAUTH_TOKEN}},timeout);
   return Array.isArray(x.sounds) ? x.sounds : [];
 }
-async function processReply(question, pending) {
+function readyAck(sounds) {
+  const match = sounds.find(s=>s.originalName === ACK_NAME && s.isProcessed === true && !s.error && validSoundId(s.id));
+  return match?.id || null;
+}
+async function ensureAck() {
+  try {
+    const sounds = await soundList(2500);
+    if (readyAck(sounds)) return;
+    const existing = sounds.find(s=>s.originalName === ACK_NAME && !s.error && validSoundId(s.id));
+    if (existing) {
+      await pollYandexProcessing(SKILL,existing.id,4000);
+      return;
+    }
+    const audio = await generateFishAudio(ACK_TEXT,6000);
+    const sound = await uploadYandexSound(SKILL,audio,4000,ACK_NAME);
+    if (sound.isProcessed !== true) await pollYandexProcessing(SKILL,sound.id,6000);
+    console.log("Jarvis ack: fixed voice prepared",sound.id);
+  } catch {
+    // Optional acknowledgement must never prevent the user's actual answer.
+    console.warn("Jarvis ack: preparation failed; using standard acknowledgement");
+  }
+}
+async function processReply(question, pending, needsAck) {
   let scenario, stage = "scenario";
   const start = Date.now();
   try {
@@ -78,6 +104,8 @@ async function processReply(question, pending) {
     const sound = await uploadYandexSound(SKILL,audio,12000,pending.name);
     stage = "processing";
     if(sound.isProcessed !== true && !(await pollYandexProcessing(SKILL,sound.id,12000)).processed) throw new Error("NOT_READY");
+    // Prepare the short phrase only until the paired user's state records its resource.
+    if(needsAck) await ensureAck();
     stage = "launch";
     if(!validPending(pending)) throw new Error("EXPIRED");
     await launch(scenario);
@@ -99,7 +127,10 @@ async function playPending(res, state) {
     const matches = sounds.filter(s=>s.originalName === pending.name);
     if(matches.length === 1 && matches[0].isProcessed === true && !matches[0].error && /^[a-zA-Z0-9-]{10,100}$/.test(matches[0].id || "")) {
       console.log("Jarvis live playback: exact job audio selected",matches[0].id);
-      return reply(res,"Ответ Джарвиса.",{jarvisPending:null},`<speaker audio="dialogs-upload/${SKILL}/${matches[0].id}.opus">`);
+      const ack = readyAck(sounds);
+      const update = {jarvisPending:null};
+      if (ack) update.jarvisAck = ack;
+      return reply(res,"Ответ Джарвиса.",update,soundTts(matches[0].id));
     }
   } catch { console.warn("Jarvis live playback: lookup failed"); }
   return reply(res,"Сэр, не удалось подготовить ответ. Попробуйте ещё раз.",{jarvisPending:null});
@@ -143,7 +174,9 @@ export default async function handler(req,res) {
   const pending = { name:"jarvis-live-"+at+"-"+randomUUID().replace(/-/g,"")+".mp3", at };
   const question = text.slice(0,1000);
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
-  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending)));
+  const ack = validSoundId(state.jarvisAck) ? state.jarvisAck : null;
+  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack)));
   console.log("Jarvis live: job accepted");
-  return reply(res,"Одну секунду, сэр.",{jarvisPending:pending});
+  if (ack) console.log("Jarvis ack: custom voice selected",ack);
+  return reply(res,ACK_TEXT,{jarvisPending:pending},ack ? soundTts(ack) : undefined);
 }
