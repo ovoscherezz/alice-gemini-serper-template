@@ -425,7 +425,8 @@ function homeReport(info,intent){
   return "Сэр, докладываю обстановку дома. "+output+" Это последние данные устройств, а не физическая проверка помещения.";
 }
 
-async function answerHome(intent,info) {
+async function answerHome(intent,info,mem) {
+  if(intent.type==="memory_note")return answerNote(intent,mem);
   if(intent.type==="style"){
     if(intent.mode==="short")return "Принято, сэр. Режим кратких ответов включён. Сэкономим ваше время и немного процессорных ресурсов.";
     if(intent.mode==="detailed")return "Подробный режим активирован, сэр. Объяснять буду обстоятельнее, но без трёхтомных энциклопедий.";
@@ -445,7 +446,7 @@ async function answerHome(intent,info) {
   if(intent.type==="home_report"||intent.type==="home_temperature")return homeReport(info,intent);
   if(intent.type==="clear_context")return "Принято, сэр. Начинаем с чистого листа. Предыдущий контекст больше не использую.";
   if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
-  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы и понимаю некоторые уточнения. Погодная сводка — погода в Балашихе и Москве. Утренний брифинг — погода и свежие заголовки новостей. Можно отдельно попросить новости мира или технологии. Для умного дома: обстановка дома, список устройств или состояние освещения. Для ёлки: запусти новогоднее настроение, а выключить — праздник окончен. Скажите новая тема, чтобы начать разговор заново. Можно сказать расскажи подробнее или разберись глубже, а командой самодиагностика проверить доступные системы.";
+  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы и понимаю некоторые уточнения. Погодная сводка — погода в Балашихе и Москве. Утренний брифинг — погода и свежие заголовки новостей. Можно отдельно попросить новости мира или технологии. Для умного дома: обстановка дома, список устройств или состояние освещения. Для ёлки: запусти новогоднее настроение, а выключить — праздник окончен. Скажите новая тема, чтобы начать разговор заново. Можно сказать расскажи подробнее или разберись глубже. Для памяти: повтори последний ответ, запомни что зарядка лежит на полке, что ты помнишь, забудь про зарядку. Команда самодиагностика проверит доступные системы.";
   if(intent.type==="inventory") return homeInventory(info);
   if(intent.type==="scenes"){
     const scenes=(Array.isArray(info.scenarios)?info.scenarios:[]).filter(s=>s.is_active===true && s.name!==SCENARIO && s.name!=="Тест Джарвиса").map(s=>cleanName(s.name)).filter(Boolean);
@@ -556,9 +557,10 @@ const DEPTH_PHRASES="(?:расскажи|объясни|ответь) (?:под�
 const DEPTH_ONLY=new RegExp("^(?:а |и )?(?:"+DEPTH_PHRASES+")(?: пожалуйста)?$");
 const DEPTH_REQUEST=new RegExp("(?:^| )(?:"+DEPTH_PHRASES+")(?= |$)");
 function depthRequest(question){return DEPTH_REQUEST.test(normalizeHome(question));}
+const repeatIntent=question=>/^(?:повтори(?: пожалуйста)?(?: последний| предыдущий)? ответ|повтори что ты сказал|повтори сказанное|еще раз(?: пожалуйста)?|повтори ответ еще раз)$/.test(normalizeHome(question));
 function isFollowupQuestion(question){
   const q=normalizeHome(question);
-  if(DEPTH_ONLY.test(q))return true;
+  if(DEPTH_ONLY.test(q)||repeatIntent(question))return true;
   return /^(?:а |и )?(?:почему(?: так)?|как так|объясни подробнее|расскажи подробнее|продолжай|расскажи об этом|что это значит|как это работает|приведи пример|можешь подробнее|подробнее)(?: пожалуйста)?$/.test(q) || /^(?:а как|а что|а сколько|а если|а где|а когда|а почему|а он|а она|а это)(?:$| )/.test(q);
 }
 function safeTopic(question,entities){
@@ -569,11 +571,14 @@ function safeTopic(question,entities){
 }
 
 // Optional full short-term memory. Disabled until the owner explicitly enables a dedicated store.
+function safeMemoryText(value,max=240){
+  return typeof value==="string"&&value.trim().length>=2&&value.length<=max&&!/[<>@]|https?:|\d{5,}|(?:парол|секрет|токен|паспорт|адрес|телефон|пин-код|пин код|банковск|номер карты|счет|счёт|медицин|диагноз|лекарств|болезн|зарплат|личн[а-яё]* данн|документ[а-яё]*|код от|код доступ|ключ[а-яё]* от|ключ[а-яё]* квартир)/i.test(value);
+}
 function memoryConfig(){
   if(process.env.JARVIS_MEMORY_ENABLED!=="true")return null;
   try{
-    const url=new URL(process.env.UPSTASH_REDIS_REST_URL||"");
-    const token=process.env.UPSTASH_REDIS_REST_TOKEN;
+    const url=new URL(process.env.UPSTASH_REDIS_REST_URL||process.env.KV_REST_API_URL||"");
+    const token=process.env.UPSTASH_REDIS_REST_TOKEN||process.env.KV_REST_API_TOKEN;
     if(url.protocol!=="https:"||!url.hostname.endsWith(".upstash.io")||url.username||url.password||url.search||url.hash||!token)return null;
     return {url:url.origin,token};
   }catch{return null;}
@@ -592,7 +597,7 @@ function sealMemory(value,scope){
 }
 function openMemory(encoded,scope){
   try{
-    if(typeof encoded!=="string"||encoded.length>3000)return null;
+    if(typeof encoded!=="string"||encoded.length>10000)return null;
     const raw=Buffer.from(encoded,"base64url");if(raw.length<29)return null;
     const decipher=createDecipheriv("aes-256-gcm",memoryCryptoKey(),raw.subarray(0,12));
     decipher.setAAD(Buffer.from(scope,"utf8"));decipher.setAuthTag(raw.subarray(12,28));
@@ -600,10 +605,10 @@ function openMemory(encoded,scope){
     return value;
   }catch{return null;}
 }
-async function memoryRest(command){
+async function memoryRest(command,timeout=650){
   const config=memoryConfig();if(!config)return null;
   try{
-    const data=await json(config.url,{method:"POST",headers:{Authorization:"Bearer "+config.token,"Content-Type":"application/json"},body:JSON.stringify(command)},650);
+    const data=await json(config.url,{method:"POST",headers:{Authorization:"Bearer "+config.token,"Content-Type":"application/json"},body:JSON.stringify(command)},timeout);
     if(data.error)throw Error("MEMORY_BACKEND_ERROR");
     return data.result??null;
   }catch{console.warn("Jarvis memory: store temporarily unavailable");return null;}
@@ -614,13 +619,14 @@ async function readFullMemory(mem,at){
   if(!mem?.key||!mem.followup)return null;
   const item=openMemory(await memoryRest(["GET",latestMemoryKey(mem.key)]),mem.key);
   if(!item||!contextFresh(item,at)||typeof item.q!=="string"||typeof item.a!=="string"||item.at<(mem.barrier||0)||item.at<=(mem.clearedAt||0))return null;
-  return [{role:"user",text:item.q.slice(0,250)},{role:"model",text:item.a.slice(0,450)}];
+  return [{role:"user",text:item.q.slice(0,400)},{role:"model",text:item.a.slice(0,1024)}];
 }
 async function saveMemoryJob(mem,pending,question,answer){
   // No home commands, weather, headlines, or potentially sensitive personal details.
-  if(!mem?.key||mem.skip||!safeTopic(question,[])||!safeTopic(answer,[]))return;
+  if(!mem?.key||mem.skip||repeatIntent(question)||!safeTopic(question,[])||!safeMemoryText(answer,1024))return;
   try{
-    const sealed=sealMemory({q:question.slice(0,250),a:answer.slice(0,450),at:pending.at},mem.key);
+    const q=mem.anchor&&safeMemoryText(mem.anchor,400)?(mem.anchor+(DEPTH_ONLY.test(normalizeHome(question))?"":"; уточнение: "+question)).slice(0,400):question.slice(0,250);
+    const sealed=sealMemory({q,a:answer.slice(0,1024),at:pending.at},mem.key);
     await memoryRest(["SET",jobMemoryKey(mem.key,pending),sealed,"EX",180]);
   }catch{console.warn("Jarvis memory: could not store completed turn");}
 }
@@ -640,6 +646,83 @@ async function promoteMemoryJob(account,pending,clearedAt){
 }
 async function clearFullMemory(account){
   if(account&&memoryConfig())await memoryRest(["DEL",latestMemoryKey(account)]);
+}
+
+
+function noteIntent(question,entities){
+  const q=normalizeHome(question);
+  if(/^(?:что ты помнишь|что ты запомнил|мои заметки|наши заметки|перечисли заметки|покажи заметки|что мы записали)$/.test(q))return {type:"memory_note",op:"list"};
+  const match=String(question||"").trim().match(/^(?:запомни(?:те)?(?: пожалуйста)?(?:[ ,]+что)?|сохрани заметку|запиши заметку)\s*[:,]?\s*(.+?)[.!?]*$/i);
+  if(match){
+    const value=match[1].trim().replace(/^что\s+/i,"");
+    if(!value||/^(?:контекст|разговор|свет|освещение|текущее освещение)(?:$| как )/i.test(value))return null;
+    const sensitive=Array.isArray(entities)&&entities.some(e=>e?.type==="YANDEX.FIO"||(e?.type==="YANDEX.GEO"&&(e.value?.street||e.value?.house_number)));
+    if(sensitive||!safeMemoryText(value,180))return {type:"memory_note",op:"unsafe"};
+    const named=value.match(/^(.+?)\s+(?:лежит|лежат|находится|находятся|хранится|хранятся)\s+(.+)$/i);
+    const label=(named?named[1]:value).trim();
+    return {type:"memory_note",op:"save",value,label};
+  }
+  const lookup=q.match(/^(?:где лежит|где лежат|где хранится|где находятся|где я положил|куда я положил|что ты помнишь про|что ты знаешь из заметок про|напомни где) (.+)$/);
+  if(lookup)return {type:"memory_note",op:"find",label:lookup[1]};
+  const forget=q.match(/^(?:забудь про|удали заметку про|забудь заметку про) (.+)$/);
+  if(forget)return {type:"memory_note",op:"forget",label:forget[1]};
+  return null;
+}
+const noteKey=account=>"jarvis:notes:v1:"+account;
+const noteField=(account,label)=>createHmac("sha256",memoryCryptoKey()).update(account+"|"+normalizeHome(label)).digest("hex");
+function parseNotes(raw,account){
+  if(raw===null||raw===undefined)return null;
+  let pairs;
+  if(Array.isArray(raw)){pairs=[];for(let i=0;i+1<raw.length;i+=2)pairs.push([raw[i],raw[i+1]]);}
+  else if(typeof raw==="object")pairs=Object.entries(raw);
+  else return null;
+  return pairs.slice(0,80).flatMap(([field,body])=>{
+    if(!/^[a-f0-9]{64}$/.test(field))return [];
+    const item=openMemory(body,account+":note:"+field);
+    return item&&safeMemoryText(item.value,180)&&typeof item.label==="string"&&Number.isFinite(item.at)?[{...item,field}]:[];
+  }).sort((a,b)=>b.at-a.at);
+}
+function noteMatches(notes,query){
+  const clean=normalizeHome(query);
+  const exact=notes.filter(x=>normalizeHome(x.label)===clean);
+  if(exact.length)return exact;
+  const terms=clean.split(" ").filter(t=>t.length>=3&&!["про","что","где","это","моя","мой"].includes(t));
+  if(!terms.length)return [];
+  const matches=notes.filter(x=>{
+    const words=normalizeHome(x.label+" "+x.value).split(" ");
+    return terms.every(t=>words.some(w=>w===t||(t.length>=4&&w.length>=4&&w.slice(0,Math.min(5,t.length-1))===t.slice(0,Math.min(5,t.length-1)))));
+  });
+  return matches;
+}
+async function answerNote(intent,mem){
+  if(!mem?.key||!memoryConfig())return "Сэр, облачное хранилище заметок пока недоступно.";
+  if(intent.op==="unsafe")return "Сэр, на общей колонке я сохраняю только бытовые заметки, без паролей, документов, личных данных и других секретов.";
+  const key=noteKey(mem.key);
+  if(intent.op==="save"){
+    const label=intent.label,value=intent.value;
+    if(!safeMemoryText(value,180)||!label||label.length>180)return "Сэр, сформулируйте короткую бытовую заметку.";
+    const field=noteField(mem.key,label);
+    const [count,exists]=await Promise.all([memoryRest(["HLEN",key],1500),memoryRest(["HEXISTS",key,field],1500)]);
+    if(!Number.isInteger(count)||!Number.isInteger(exists))return "Сэр, не удалось проверить хранилище. Заметка не подтверждена.";
+    if(count>=60&&!exists)return "Сэр, в общей памяти уже шестьдесят заметок. Удалите ненужную, чтобы освободить место.";
+    const encoded=sealMemory({label,value,at:Date.now()},mem.key+":note:"+field);
+    const result=await memoryRest(["HSET",key,field,encoded],1500);
+    if(result!==0&&result!==1)return "Сэр, запись заметки не подтверждена. Попробуйте позже.";
+    console.log("Jarvis memory: household note saved");
+    return "Запомнил, сэр. "+value+". В следующий раз напомню по запросу.";
+  }
+  const notes=parseNotes(await memoryRest(["HGETALL",key],1800),mem.key);
+  if(!notes)return "Сэр, хранилище заметок временно недоступно.";
+  if(intent.op==="list"){
+    if(!notes.length)return "Сэр, в общей памяти пока нет сохранённых заметок.";
+    return "Сэр, сохранённых бытовых заметок: "+notes.length+". "+notes.slice(0,5).map(x=>x.value).join(". ")+(notes.length>5?". Остальные можно найти, назвав тему.":".");
+  }
+  const found=noteMatches(notes,intent.label);
+  if(!found.length)return "Сэр, такой бытовой заметки не нашёл. Если хотите, можете мне её продиктовать.";
+  if(intent.op==="find")return "Сэр, в памяти записано: "+found.slice(0,3).map(x=>x.value).join(". ")+".";
+  if(found.length!==1)return "Сэр, найдено несколько подходящих заметок. Уточните, какую именно нужно забыть.";
+  const result=await memoryRest(["HDEL",key,found[0].field],1500);
+  return result===1?"Заметку удалил, сэр.":result===0?"Сэр, этой заметки уже нет в памяти.":"Сэр, удаление не подтверждено.";
 }
 
 function genericTopicContext(question,state,at){
@@ -1005,6 +1088,8 @@ async function answerQuestion(question,weather,topicHint,news,mem,style) {
   if(news)return answerNews(news);
   if(weather) return answerWeather(weather);
   const history=await readFullMemory(mem,Date.now());
+  if(repeatIntent(question))return history?.[1]?.text||"Сэр, последнего доступного ответа в памяти нет. Я могу ответить заново, если напомните вопрос.";
+  if(history?.[0]?.text&&mem)mem.anchor=history[0].text;
   const deep=depthRequest(question);
   if(deep&&DEPTH_ONLY.test(normalizeHome(question))&&!topicHint&&!history?.length)return "Сэр, уточните, какую тему нужно разобрать подробнее. Предмет анализа пока не определён.";
   let input=!history&&topicHint?"Предыдущая тема разговора: "+topicHint+". Новый вопрос пользователя: "+question+". Ответь на уточнение, если оно относится к прошлой теме; если нет, не навязывай контекст. Не утверждай, что помнишь предыдущий ответ дословно.":question;
@@ -1072,7 +1157,7 @@ async function processReply(question, pending, needsAck, weather, home, topicHin
       scenario=scenarioIdFrom(info);
       stage="home";
       if(home.type==="clear_context")await clearFullMemory(mem?.key);
-      answer=fitAliceText(await answerHome(home,info));
+      answer=fitAliceText(await answerHome(home,info,mem));
     } else {
       const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather,topicHint,news,mem,style)]);
       if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
@@ -1208,7 +1293,7 @@ export default async function handler(req,res) {
   const question = text.slice(0,1000);
   const news=newsIntent(question);
   const weather=news?null:(weatherIntent(question,b.request?.nlu?.entities)||followWeatherIntent(question,state,at));
-  const home=weather||news?null:homeIntent(question);
+  const home=weather||news?null:(noteIntent(question,b.request?.nlu?.entities)||homeIntent(question));
   const topicHint=weather||home||news?"":genericTopicContext(question,state,at);
   const fullMemoryEnabled=Boolean(memoryConfig());
   const following=!weather&&!home&&!news&&isFollowupQuestion(question)&&Boolean(safeTopic(question,b.request?.nlu?.entities));
