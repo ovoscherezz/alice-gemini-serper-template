@@ -7,7 +7,7 @@ const SCENARIO = "Ответ Джарвиса";
 const TTL = 120000;
 const ACK_NAME = "jarvis-ack-v1.mp3";
 const ACK_TEXT = "Одну секунду, сэр.";
-const BANK_VERSION = 2;
+const BANK_VERSION = 3;
 const BANK_LINES = [
   "Принято, сэр. Запускаю мыслительный процесс. Постараюсь не перегреть реактор.",
   "Разумеется, сэр. Анализирую данные и спешу заверить: ни один электрон в процессе не пострадает.",
@@ -22,8 +22,8 @@ const BANK_LINES = [
   "Запрос получен, сэр. Отделяю главное от лишнего. Как обычно, постараюсь быть полезным, а не многословным.",
   "С удовольствием, сэр. Обрабатываю ваш запрос. Судя по нагрузке на процессор, сегодня будет интересно."
 ];
-const bankName = i => "jarvis-wait-bank-v"+(i===0?1:BANK_VERSION)+"-"+String(i+1).padStart(2,"0")+".mp3";
-const WELCOME_VERSION=1;
+const bankName = i => i===0 ? VOLUME_TEST_NAME : "jarvis-wait-bank-v"+BANK_VERSION+"-"+String(i+1).padStart(2,"0")+".wav";
+const WELCOME_VERSION=2;
 const RETURN_AFTER_MS=60*60*1000;
 const VOLUME_TEST_NAME="jarvis-wait-volume-test-v1.wav";
 const WELCOME_LINES=[
@@ -33,7 +33,7 @@ const WELCOME_LINES=[
   "Рад вашему возвращению, сэр. Все системы готовы, а здравый смысл по-прежнему в приоритете. Приступаю.",
   "С возвращением, сэр. Готов к новым задачам. Посмотрим, какую часть Вселенной будем сегодня разбирать."
 ];
-const welcomeName=i=>"jarvis-welcome-v"+WELCOME_VERSION+"-"+String(i+1).padStart(2,"0")+".mp3";
+const welcomeName=i=>"jarvis-welcome-v"+WELCOME_VERSION+"-"+String(i+1).padStart(2,"0")+".wav";
 const validSoundId = id => typeof id === "string" && /^[a-zA-Z0-9-]{10,100}$/.test(id);
 const soundTts = id => `<speaker audio="dialogs-upload/${SKILL}/${id}.opus">`;
 const IOT = "https://api.iot.yandex.net/v1.0";
@@ -147,7 +147,7 @@ function normalizeWaitingWav(input) {
   if(!active||peak<0.015)throw Error("SILENT_WAV");
   const rms=Math.sqrt(energy/active),target=10**(-15/20);
   // Up to 6 dB of gain, with a soft limiter only on the highest peaks.
-  const gain=Math.max(1,Math.min(10**(6/20),target/rms));
+  const gain=Math.max(10**(-6/20),Math.min(10**(6/20),target/rms));
   let newEnergy=0,limited=0;
   for(let p=0;p<frames;p+=block){
     const end=Math.min(frames,p+block);let before=0,after=0;
@@ -198,8 +198,9 @@ async function prepareBank() {
       if(known.has(a.name)) continue;
       if(Date.now()-started>budget-18000) break;
       try {
-        const audio=await generateFishAudio(a.line,6500);
-        const sound=await uploadYandexSound(SKILL,audio,6000,a.name);
+        const wav=await generateFishAudio(a.line,10000,{format:"wav"});
+        const audio=normalizeWaitingWav(wav);
+        const sound=await uploadYandexSound(SKILL,audio,8000,a.name);
         known.add(a.name);
         console.log("Jarvis "+a.group+": uploaded",a.i+1,sound.id);
       } catch(error) {
