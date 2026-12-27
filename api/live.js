@@ -195,6 +195,11 @@ function homeIntent(question) {
      /^(?:какие|какими)\s+(?:умные|умными)?\s*устройств[а-я]*\s+(?:у меня|ты|есть|подключен|доступн|можешь)[а-я\s-]*$/.test(q))return {type:"inventory"};
   if(/^(?:список|назови|перечисли|какие есть)\s+(?:доступных\s+)?сценари[а-я]*$/.test(q))return {type:"scenes"};
   if(/^(?:какой|где)\s+(?:сейчас\s+)?свет\s+(?:сейчас\s+)?включен$|^состояние освещения$|^проверь освещение$/.test(q))return {type:"light_status"};
+  // A distinct skill-specific command avoids the native assistant intercepting an ordinary light command.
+  if(/^(?:активируй |запусти )?(?:новогодний|праздничный) протокол(?: старт| активация)?$/.test(q))return {type:"festive",on:true};
+  if(/^(?:заверши|останови|деактивируй) (?:новогодний|праздничный) протокол$|^(?:новогодний|праздничный) протокол (?:стоп|деактивация)$/.test(q))return {type:"festive",on:false};
+  const protocol=q.match(/^протокол (?:света|освещения) (активация|деактивация) (.+)$/);
+  if(protocol)return {type:"light_power",target:protocol[2],on:protocol[1]==="активация"};
   const match=q.match(/^(?:пожалуйста )?(включи|выключи|зажги|погаси) (.+)$/);
   if(match)return {type:"light_power",target:match[2].replace(/ пожалуйста$/,""),on:["включи","зажги"].includes(match[1])};
   const brightness=q.match(/^(?:установи|поставь|сделай) яркость (.+?) (?:на )?(\d{1,3})(?: процент[а-я]*)?$/);
@@ -253,12 +258,23 @@ async function answerHome(intent,info) {
     });
     return "Сэр, по последним данным умного дома: "+status.join("; ")+".";
   }
-  const picked=exactLight(info,intent.target);
+  let picked;
+  if(intent.type==="festive") {
+    // The owner identified only the Christmas tree outlet as permitted.
+    // No general socket control, no group action, and no guessing from a partial name.
+    const treeNames=new Set(["елка","елка гостиная","новогодняя елка","новогодняя елка гостиная"]);
+    const matches=(Array.isArray(info.devices)?info.devices:[]).filter(d=>
+      typeof d.id==="string" && (d.type==="devices.types.socket" || isLight(d)) &&
+      treeNames.has(canonicalHome(d.name)) &&
+      (Array.isArray(d.capabilities)?d.capabilities:[]).some(c=>c.type===HOME_ON_OFF));
+    if(matches.length!==1)return "Сэр, не удалось однозначно определить розетку ёлки. Уточните её точное название в Доме с Алисой.";
+    picked={match:{kind:"device",data:matches[0]}};
+  } else picked=exactLight(info,intent.target);
   if(picked.error)return picked.error;
   const {kind,data}=picked.match;
   const caps=Array.isArray(data.capabilities)?data.capabilities:[];
   let action;
-  if(intent.type==="light_power"){
+  if(intent.type==="light_power"||intent.type==="festive"){
     if(!caps.some(c=>c.type===HOME_ON_OFF))return "Сэр, этот светильник не поддерживает управление питанием.";
     action={type:HOME_ON_OFF,state:{instance:"on",value:intent.on}};
   }else if(intent.type==="light_brightness"){
@@ -280,7 +296,12 @@ async function answerHome(intent,info) {
   const ok=result.status==="ok"&&targets.length>0&&successful.length===targets.length;
   console.log("Jarvis home: light action",ok?"DONE":"NOT_CONFIRMED",typeof result.request_id==="string"?result.request_id.slice(0,80):"");
   if(!ok)return successful.length?"Сэр, команда выполнена только для части светильников. Проверьте остальные.":"Сэр, умный дом не подтвердил выполнение команды. Проверьте устройство.";
-  return intent.type==="light_power"?"Выполнено, сэр. "+cleanName(data.name)+(intent.on?" включено.":" выключено."):"Готово, сэр. Яркость устройства "+cleanName(data.name)+" установлена на "+intent.value+" процентов.";
+  if(intent.type==="festive")return intent.on?
+    "Новогодний протокол активирован, сэр. Питание ёлки включено. Полагаю, даже реактор позавидует этому сиянию.":
+    "Новогодний протокол завершён, сэр. Ёлка переведена в режим ожидания. Праздничное настроение оставляю включённым.";
+  return intent.type==="light_power"?
+    (intent.on?"Готово, сэр. Освещение активировано. ":"Выполнено, сэр. Освещение переведено в режим ожидания. ")+cleanName(data.name)+(intent.on?" включено.":" выключено."):
+    "Готово, сэр. Яркость устройства "+cleanName(data.name)+" установлена на "+intent.value+" процентов.";
 }
 
 const WEATHER_CITIES={
