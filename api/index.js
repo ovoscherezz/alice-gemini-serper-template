@@ -332,7 +332,8 @@ async function generateFishAudio(text, timeoutMs) {
 async function uploadYandexSound(
   skillId,
   audioBuffer,
-  timeoutMs
+  timeoutMs,
+  filename = "jarvis-test.mp3"
 ) {
   const token = process.env.YANDEX_OAUTH_TOKEN;
 
@@ -349,7 +350,7 @@ async function uploadYandexSound(
   form.append(
     "file",
     new Blob([audioBuffer], { type: "audio/mpeg" }),
-    "jarvis-test.mp3"
+    filename
   );
 
   const { response, data } = await fetchJson(
@@ -1007,6 +1008,24 @@ function fishErrorForUser(error) {
   }
 }
 
+async function latestTestAudio(skillId) {
+  const token = process.env.YANDEX_OAUTH_TOKEN;
+  if (!token || skillId !== "4156690f-a047-4dcc-970b-743994f7f3a1") return null;
+  const { response, data } = await fetchJson(
+    `https://dialogs.yandex.net/api/v1/skills/${encodeURIComponent(skillId)}/sounds`,
+    { method: "GET", headers: { Authorization: `OAuth ${token}` } },
+    2700
+  );
+  if (!response.ok || !Array.isArray(data?.sounds)) return null;
+  const now = Date.now();
+  const candidates = data.sounds
+    .map(sound => ({ sound, match: /^jarvis-cloud-test-(\d{13})-[a-f0-9]{32}\.mp3$/.exec(sound.originalName || "") }))
+    .filter(x => x.match && now - Number(x.match[1]) >= -5000 && now - Number(x.match[1]) < 120000)
+    .sort((a,b) => Number(b.match[1])-Number(a.match[1]));
+  const sound = candidates[0]?.sound;
+  return sound?.isProcessed === true && !sound.error && /^[a-zA-Z0-9-]{10,100}$/.test(sound.id || "") ? sound.id : null;
+}
+
 export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
@@ -1064,6 +1083,20 @@ export default async function handler(req, res) {
   const skillId = String(
     body?.session?.skill_id || ""
   ).trim();
+
+  if (/^(воспроизведи тестовый ответ)[.!?]*$/i.test(text)) {
+    try {
+      const id = await latestTestAudio(skillId);
+      if (id) {
+        const result = audioResponse("Тестовый ответ Джарвиса.", skillId, id, []);
+        result.response.end_session = true;
+        return res.status(200).json(result);
+      }
+    } catch (error) {
+      console.warn("Jarvis cloud test playback failed:", error?.name || "error");
+    }
+    return res.status(200).json(aliceResponse("Свежий тестовый ответ ещё не готов.", true, []));
+  }
 
   if (isVoiceTestCommand(text)) {
     console.log(
@@ -1309,5 +1342,10 @@ export {
   jarvisVoiceTest,
   isConnectionTestCommand,
   isFishTestCommand,
-  isFishConnectionTestCommand
+  isFishConnectionTestCommand,
+  askGemini,
+  generateFishAudio,
+  uploadYandexSound,
+  pollYandexProcessing,
+  latestTestAudio
 };
