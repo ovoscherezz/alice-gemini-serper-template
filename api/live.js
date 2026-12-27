@@ -739,22 +739,130 @@ function formatDay(data,city,offset,only) {
   if(!day)statements.push("прогноз на день не получен");
   return {text:statements.join(". ")+".",rows:adviceRows};
 }
-function weatherAdvice(rows) {
-  const actual=rows.map(x=>Number.isFinite(x.feelsLike)?x.feelsLike:x.temperature).filter(Number.isFinite);
+const WEATHER_ADVICE = {
+  severeCold:[
+    "Сэр, сегодня выходить без зимней экипировки — эксперимент, который я не рекомендую",
+    "Сэр, тёплая куртка, шапка и перчатки обязательны. Сохранение тепла в приоритете",
+    "Температура не располагает к героизму, сэр. Лучше одеться в несколько тёплых слоёв",
+    "Сэр, предлагаю утеплиться основательно. Даже реактору в такую погоду пришлось бы поработать",
+    "Моя рекомендация, сэр: зимняя куртка и варежки. Подвигов на холоде сегодня не планируем",
+    "Сэр, на улице ощутимый мороз. Шарф и тёплая обувь — разумный выбор",
+    "Предлагаю включить режим максимального утепления, сэр. Без перчаток лучше не выходить",
+    "Сэр, мороз отступать не намерен. Тёплая верхняя одежда и закрытые уши будут кстати"
+  ],
+  cold:[
+    "Сэр, тёплая куртка и шапка сегодня явно не будут лишними",
+    "Предлагаю утеплиться, сэр. Проверять морозоустойчивость организма сегодня необязательно",
+    "Сэр, на вашем месте я бы выбрал зимнюю куртку и закрытую обувь",
+    "Рекомендую захватить перчатки, сэр. Пальцы пригодятся для управления высокими технологиями",
+    "Сэр, лёгкую одежду сегодня лучше оставить в гардеробной. Куртка и шарф справятся лучше",
+    "Если выходите надолго, сэр, добавьте тёплый слой. Экономить на собственном комфорте не стоит",
+    "Сэр, шапку лучше не забывать. Перегрев реактора сейчас менее вероятен, чем ваше переохлаждение",
+    "Мой выбор на сегодня, сэр: тёплая верхняя одежда. Пусть охлаждением занимаются компьютеры"
+  ],
+  cool:[
+    "Сэр, хорошая куртка и дополнительный слой под ней будут к месту",
+    "Рекомендую одеться потеплее, сэр. Лишний слой проще снять, чем искать дополнительный обогрев",
+    "Сэр, сегодня погода за многослойность. Свитер под курткой будет удачным решением",
+    "Предлагаю не рисковать комфортом, сэр. Возьмите куртку, даже если выходите ненадолго",
+    "Сэр, на лёгкую одежду я бы пока не переходил. Природа не спешит с обновлением",
+    "Сегодня разумнее выбрать тёплую верхнюю одежду, сэр. К испытаниям на холоде мы не готовились",
+    "Сэр, не забудьте вещь потеплее на случай долгой прогулки",
+    "Мой расчёт, сэр: дополнительный слой одежды — проще и надёжнее любого портативного обогревателя"
+  ],
+  warm:[
+    "Сэр, одежда по сезону вполне подойдёт",
+    "Сэр, специального утепления не требуется. Выбирайте то, в чём вам комфортно",
+    "Предлагаю обычный комплект по погоде, сэр. Без излишней экипировки",
+    "Сэр, с температурой всё довольно спокойно. Одежду выбирайте по длительности прогулки",
+    "Сегодня достаточно повседневной одежды по сезону, сэр",
+    "Сэр, ничего экстраординарного в температурном режиме. Главное, учитывайте ветер и осадки",
+    "Моя рекомендация простая, сэр: привычная одежда по температуре, без лишних усложнений",
+    "Сэр, погодный гардероб не требует сложных расчётов. Ориентируйтесь на собственный комфорт"
+  ],
+  hot:[
+    "Сэр, лёгкая одежда и бутылка воды не помешают",
+    "Предлагаю не перегреваться, сэр. Выберите дышащую одежду и захватите воду",
+    "Сэр, охлаждение сегодня актуально не только для реактора. Лёгкая одежда и вода пригодятся",
+    "На долгую прогулку лучше взять воду, сэр, и по возможности выбирать тень",
+    "Сэр, оставьте плотную одежду дома. Головной убор и вода будут полезнее",
+    "Моя рекомендация, сэр: минимум лишних слоёв и регулярные паузы в тени",
+    "Сэр, сегодня стоит поберечь систему охлаждения организма. Не забывайте пить воду",
+    "В жару не стоит устраивать тест на выносливость, сэр. Лёгкая одежда и вода — в приоритете"
+  ],
+  rain:[
+    "Зонт тоже пригодится",
+    "На случай осадков захватите зонт",
+    "Рекомендую добавить в экипировку защиту от дождя",
+    "Водонепроницаемая обувь была бы кстати",
+    "Зонт сегодня — вполне достойный аксессуар",
+    "Лучше взять зонт заранее, чем искать укрытие в последний момент",
+    "Не помешает лёгкая защита от осадков",
+    "Погоде лучше не доверять настолько, чтобы оставлять зонт дома"
+  ],
+  windyRain:[
+    "При таком ветре непромокаемая куртка надёжнее зонта",
+    "Защиту от дождя лучше выбрать с капюшоном",
+    "Ветер и осадки — аргумент в пользу непромокаемого верхнего слоя",
+    "Зонт может оказаться не самым удобным вариантом. Возьмите дождевик",
+    "Предпочёл бы куртку с капюшоном, а не борьбу с зонтом",
+    "Ветрозащитная и непромокаемая одежда будет кстати",
+    "Для прогулки пригодится верхний слой, который защитит от ветра и дождя",
+    "Сегодня лучше защититься и от осадков, и от ветра"
+  ],
+  snow:[
+    "Обувь с хорошим сцеплением не помешает",
+    "Если дороги заснежены, не торопитесь на скользких участках",
+    "Зимняя обувь с нескользкой подошвой — удачное дополнение",
+    "Перед выходом стоит проверить подошву обуви",
+    "Возможный снег — хороший повод выбрать обувь с надёжным протектором",
+    "На заснеженных дорожках лучше двигаться осторожнее",
+    "Предлагаю не экспериментировать со скольжением: выбирайте подходящую обувь",
+    "Обувь с хорошим сцеплением сегодня будет полезнее большинства гаджетов"
+  ],
+  wind:[
+    "Ветрозащитный верхний слой тоже пригодится",
+    "Учтите ветер и выбирайте одежду, которая не продувается",
+    "Куртка с капюшоном будет разумным выбором",
+    "В открытых местах может быть прохладнее. Защититесь от ветра",
+    "От ветра лучше защититься заранее",
+    "Стоит предпочесть одежду с хорошей защитой от ветра",
+    "На открытых участках будет ветрено — держите верхний слой под рукой",
+    "Ветер не наш союзник. Ветрозащитная одежда будет кстати"
+  ],
+  thunder:[
+    "Если начнётся гроза, лучше переждать её в помещении",
+    "При грозе или граде стоит отложить прогулку",
+    "В случае грозы держитесь подальше от открытых мест",
+    "Планируя выход, учтите возможную грозу и найдите безопасное укрытие",
+    "Если гроза застанет на улице, зайдите в здание",
+    "На время грозы лучше остаться в помещении",
+    "Рекомендую проверить обстановку перед выходом, особенно при грозе",
+    "При грозе безопасность важнее любых планов. Лучше дождаться её окончания"
+  ]
+};
+function weatherAdvice(rows,index=0) {
+  const turn=Number.isInteger(index)&&index>=0?index%8:0;
+  const choose=category=>WEATHER_ADVICE[category][turn];
+  const actual=rows.map(x=>Number.isFinite(x.feelsLike)?x.feelsLike:Number.isFinite(x.temperature)?x.temperature:x.minTemperature).filter(Number.isFinite);
+  const highs=rows.map(x=>Number.isFinite(x.temperature)?x.temperature:x.maxTemperature).filter(Number.isFinite);
   const conditions=observedConditions(rows);
   const wind=rows.map(x=>x.windSpeed).filter(Number.isFinite);
-  const min=actual.length?Math.min(...actual):null,max=actual.length?Math.max(...actual):null;
-  const wet=conditions.some(c=>/RAIN|SHOWERS|SLEET|THUNDERSTORM/.test(c));
+  const min=actual.length?Math.min(...actual):null,max=highs.length?Math.max(...highs):null;
+  const strongWind=wind.length>0&&Math.max(...wind)>=8;
+  const wet=conditions.some(c=>/RAIN|SHOWERS|SLEET/.test(c));
   const snow=conditions.some(c=>/SNOW|SLEET/.test(c));
-  let advice=[];
-  if(min!==null && min<=-10) advice.push("Сэр, зимняя куртка не обсуждается. Шапка и перчатки тоже входят в комплект");
-  else if(min!==null && min<=0) advice.push("Сэр, мой расчёт показывает: тёплая куртка и шапка будут весьма разумной инвестицией");
-  else if(min!==null && min<=8) advice.push("Сэр, рекомендую одеться потеплее: лучше снять лишний слой, чем включать режим заморозки");
-  else if(max!==null && max>=28) advice.push("Сэр, лёгкая одежда и бутылка воды не помешают");
-  else if(min!==null) advice.push("Сэр, одежда по сезону вполне подойдёт");
-  if(wind.length && Math.max(...wind)>=8) advice.push("Выбирайте ветрозащитную одежду");
-  if(wet) advice.push(wind.length && Math.max(...wind)>=8?"Непромокаемая куртка будет надёжнее зонта":"Зонт будет полезнее большинства гаджетов");
-  else if(snow) advice.push("И обувь с хорошим сцеплением не помешает");
+  const thunder=conditions.some(c=>/THUNDERSTORM|HAIL/.test(c));
+  const advice=[];
+  if(min!==null&&min<=-10)advice.push(choose("severeCold"));
+  else if(min!==null&&min<=0)advice.push(choose("cold"));
+  else if(min!==null&&min<=8)advice.push(choose("cool"));
+  else if(max!==null&&max>=28)advice.push(choose("hot"));
+  else if(min!==null)advice.push(choose("warm"));
+  if(thunder)advice.push(choose("thunder"));
+  else if(wet)advice.push(choose(strongWind?"windyRain":"rain"));
+  else if(snow)advice.push(choose("snow"));
+  else if(strongWind)advice.push(choose("wind"));
   return advice.length?advice.join(". ")+".":"";
 }
 async function yandexWeather(city) {
@@ -784,7 +892,7 @@ async function answerWeather(intent) {
     for(const offset of intent.days){const f=formatDay(result.value,city,offset);lines.push(f.text);rows.push(...f.rows);}
   }
   const ok=fetched.some(r=>r.status==="fulfilled");
-  return (ok?"Данные предоставлены Яндекс Погодой. ":"Сэр, ")+lines.map(t=>t.charAt(0).toUpperCase()+t.slice(1)).join(" ")+(rows.length?" "+weatherAdvice(rows):"");
+  return (ok?"Данные предоставлены Яндекс Погодой. ":"Сэр, ")+lines.map(t=>t.charAt(0).toUpperCase()+t.slice(1)).join(" ")+(rows.length?" "+weatherAdvice(rows,intent.adviceIndex):"");
 }
 
 
@@ -863,7 +971,7 @@ async function answerNews(intent) {
   if(intent.type==="brief"){
     const home=process.env.JARVIS_HOME_CITY;
     const city=Object.hasOwn(WEATHER_CITIES,home||"")?home:"balashikha";
-    const [weather,news]=await Promise.all([answerWeather({cities:[city],days:[0]}),answerNews({type:"world"})]);
+    const [weather,news]=await Promise.all([answerWeather({cities:[city],days:[0],adviceIndex:intent.adviceIndex}),answerNews({type:"world"})]);
     return "Сэр, краткий доклад. "+weather+" "+news;
   }
   let feeds;
@@ -1114,6 +1222,12 @@ export default async function handler(req,res) {
   const ack=volumeTest?.id || selectedDay?.id || selectedWelcome?.id || selected?.id || fallbackAck;
   const style=Number.isFinite(state.jarvisStyle?.until)&&state.jarvisStyle.until>at&&["short","detailed"].includes(state.jarvisStyle.mode)?state.jarvisStyle.mode:"normal";
   const update={jarvisPending:pending,jarvisLastQuestionAt:at};
+  if((weather?.cities&&weather?.days)||news?.type==="brief"){
+    const cursor=Number.isInteger(state.jarvisWeatherAdviceCursor)&&state.jarvisWeatherAdviceCursor>=0?(state.jarvisWeatherAdviceCursor+1)%8:0;
+    if(weather)weather.adviceIndex=cursor;
+    else news.adviceIndex=cursor;
+    update.jarvisWeatherAdviceCursor=cursor;
+  }
   if(home?.type==="style")update.jarvisStyle=home.mode==="normal"?null:{mode:home.mode,until:at+30*60*1000};
   else if(state.jarvisStyle&&style==="normal")update.jarvisStyle=null;
   const keepContext=home?.type==="style";
