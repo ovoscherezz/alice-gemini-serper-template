@@ -10,9 +10,15 @@ function authorized(req) {
     ? Object.fromEntries(new URLSearchParams(String(raw)))
     : raw || {};
   const provided = req.headers["x-jarvis-diagnostic-token"] ?? body.token;
-  if (!expected || typeof provided !== "string") return false;
-  const a = Buffer.from(expected), b = Buffer.from(provided);
-  return a.length === b.length && timingSafeEqual(a, b);
+  if (typeof provided !== "string") return false;
+  const equal = (secret) => {
+    if (!secret) return false;
+    const a = Buffer.from(secret), b = Buffer.from(provided);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  if (equal(expected)) return true;
+  const [expires, temporary] = (process.env.JARVIS_SCENARIO_TEST_CODE || "").split(":");
+  return Number(expires) > Date.now() && equal(temporary);
 }
 
 export default async function handler(req, res) {
@@ -26,7 +32,7 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
-    return res.status(200).send(`<!doctype html><html lang="ru"><meta charset="utf-8"><title>Тест Джарвиса</title><h1>Проверка запуска сценария</h1><p>Введите существующий JARVIS_DIAGNOSTIC_TOKEN. Сервер запустит только сценарий «Тест Джарвиса» один раз.</p><form method="post"><label>Диагностический токен <input type="password" name="token" autocomplete="off" required></label> <button type="submit">Запустить на Миди</button></form></html>`);
+    return res.status(200).send(`<!doctype html><html lang="ru"><meta charset="utf-8"><title>Тест Джарвиса</title><h1>Проверка запуска сценария</h1><p>Введите временный код для проверки или существующий JARVIS_DIAGNOSTIC_TOKEN. Сервер запустит только сценарий «Тест Джарвиса» один раз.</p><form method="post"><label>Диагностический токен <input type="password" name="token" autocomplete="off" required></label> <button type="submit">Запустить на Миди</button></form></html>`);
   }
   if (req.method !== "POST") return reply(405, "Method not allowed");
   if (!authorized(req)) return reply(401, "Неверный диагностический токен.");
