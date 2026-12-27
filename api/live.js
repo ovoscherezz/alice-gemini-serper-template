@@ -252,6 +252,24 @@ function exactLight(info,target) {
   }
   return {match:matches[0]};
 }
+async function verifyDeviceState(id,action,started,headers) {
+  // Read only; never retry the original POST when its result is uncertain.
+  let matching=false,fresh=false,known=false;
+  for(let attempt=0;attempt<2;attempt++){
+    if(attempt)await new Promise(resolve=>setTimeout(resolve,750));
+    try{
+      const data=await json(IOT+"/devices/"+encodeURIComponent(id),{headers},2500);
+      if(data.status!=="ok"||data.id!==id||data.state!=="online")continue;
+      const cap=(Array.isArray(data.capabilities)?data.capabilities:[]).find(c=>c.type===action.type&&c.state?.instance===action.state.instance&&c.retrievable===true);
+      if(!cap||cap.state?.value===null||cap.state?.value===undefined)continue;
+      known=true;
+      matching=cap.state.value===action.state.value;
+      fresh=Number.isFinite(cap.last_updated)&&cap.last_updated*1000>=started-2000;
+      if(matching && fresh)return {matching:true,fresh:true,known:true};
+    }catch{ /* status remains unconfirmed */ }
+  }
+  return {matching,fresh,known};
+}
 async function answerHome(intent,info) {
   if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
   if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы, сообщаю погоду в Балашихе и Москве и даю советы по одежде. Для умного дома скажите: список устройств, состояние освещения или протокол света, активация, название светильника. Для ёлки: запусти новогоднее настроение. Чтобы её выключить: праздник окончен. Если забудете, спросите: как включить ёлку?";
@@ -299,19 +317,40 @@ async function answerHome(intent,info) {
   // The target must still be a known light in the current inventory, never an arbitrary ID.
   const headers={Authorization:"Bearer "+process.env.YANDEX_IOT_TOKEN,"Content-Type":"application/json"};
   let result;
+  const started=Date.now();
   try {
     result=await json(kind==="group"?IOT+"/groups/"+encodeURIComponent(data.id)+"/actions":IOT+"/devices/actions",{method:"POST",headers,body:JSON.stringify(kind==="group"?{actions:[action]}:{devices:[{id:data.id,actions:[action]}]})},6000);
-  }catch{console.warn("Jarvis home: action request failed");return "Сэр, связь с устройством не подтверждена. Команду повторять автоматически не буду.";}
+  }catch{console.warn("Jarvis home: action request failed; checking state");}
   const targets=kind==="group"?data.devices:[data.id];
-  const successful=targets.filter(id=>(result.devices?.find(d=>d.id===id)?.capabilities || []).some(c=>c.type===action.type&&c.state?.instance===action.state.instance&&c.state?.action_result?.status==="DONE"));
-  const ok=result.status==="ok"&&targets.length>0&&successful.length===targets.length;
-  console.log("Jarvis home: light action",ok?"DONE":"NOT_CONFIRMED",typeof result.request_id==="string"?result.request_id.slice(0,80):"");
-  if(!ok)return successful.length?"Сэр, команда выполнена только для части светильников. Проверьте остальные.":"Сэр, умный дом не подтвердил выполнение команды. Проверьте устройство.";
-  if(intent.type==="festive")return intent.on?
-    "Ёлка включена, сэр. Полагаю, даже реактор позавидует этому сиянию.":
-    "Ёлка выключена, сэр. Праздничное настроение оставляю включённым.";
+  const confirmed=targets.filter(id=>(result?.devices?.find(d=>d.id===id)?.capabilities || []).some(c=>c.type===action.type&&c.state?.instance===action.state.instance&&c.state?.action_result?.status==="DONE"));
+  let ok=result?.status==="ok"&&targets.length>0&&confirmed.length===targets.length;
+  let stateVerified=false;
+  console.log("Jarvis home: light action",ok?"DONE":"NOT_CONFIRMED",typeof result?.request_id==="string"?result.request_id.slice(0,80):"");
+  if(!ok && targets.length<=12){
+    const unconfirmed=targets.filter(id=>!confirmed.includes(id));
+    const states=await Promise.all(unconfirmed.map(id=>verifyDeviceState(id,action,started,headers)));
+    const matched=states.filter(x=>x.matching).length;
+    ok=targets.length>0&&matched+confirmed.length===targets.length;
+    stateVerified=ok;
+    const allFresh=states.every(x=>x.matching&&x.fresh);
+    console.log("Jarvis home: state check",ok?(allFresh?"FRESH_MATCH":"LAST_REPORTED_MATCH"):"UNCONFIRMED",matched,unconfirmed.length);
+    if(ok&&!allFresh){
+      if(intent.type==="festive")return "Сэр, подтверждение команды не пришло. По последним данным умного дома ёлка "+(intent.on?"включена":"выключена")+".";
+      return "Сэр, по последним данным освещение уже в запрошенном состоянии. Новое подтверждение пока не получено.";
+    }
+    if(!ok && matched+confirmed.length>0)return "Сэр, часть устройств уже в нужном состоянии. Остальные не подтвердили команду.";
+  }
+  if(!ok)return "Сэр, устройство не подтвердило команду, и проверить нужное состояние пока не удалось. Возможно, действие уже выполнено. Не буду повторять его автоматически.";
+  if(intent.type==="festive"){
+    if(stateVerified)return intent.on?
+      "Сэр, розетка ответила с задержкой, но я проверил: ёлка включена. Полагаю, даже реактор позавидует этому сиянию.":
+      "Сэр, подтверждение задержалось, но ёлка выключена по данным умного дома. Праздничное настроение оставляю включённым.";
+    return intent.on?
+      "Ёлка включена, сэр. Полагаю, даже реактор позавидует этому сиянию.":
+      "Ёлка выключена, сэр. Праздничное настроение оставляю включённым.";
+  }
   return intent.type==="light_power"?
-    (intent.on?"Готово, сэр. Освещение активировано. ":"Выполнено, сэр. Освещение переведено в режим ожидания. ")+cleanName(data.name)+(intent.on?" включено.":" выключено."):
+    (stateVerified?"Проверил состояние, сэр. ":intent.on?"Готово, сэр. Освещение активировано. ":"Выполнено, сэр. Освещение переведено в режим ожидания. ")+cleanName(data.name)+(intent.on?" включено.":" выключено."):
     "Готово, сэр. Яркость устройства "+cleanName(data.name)+" установлена на "+intent.value+" процентов.";
 }
 
