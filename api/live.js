@@ -305,6 +305,7 @@ function homeIntent(question) {
   const q=normalizeHome(question);
   // Help is intentionally checked before all action patterns; a question never changes a device.
   if(/^(?:как|какую команду|что сказать|напомни|подскажи)[а-я\s-]*?(?:елк[а-я]*|новогодн[а-я]* настроение)[а-я\s-]*$/.test(q))return {type:"help_tree"};
+  if(/^(?:новая тема|начнем заново|начнем новую тему|сбрось контекст|забудь контекст|не запоминай это)$/.test(q))return {type:"clear_context"};
   if(/^(?:помощь|что ты умеешь|какие команды ты знаешь|какие команды|список команд|покажи команды|напомни команды)$/.test(q))return {type:"help_general"};
   if(/^(?:запусти|включи|активируй|создай|добавь) новогоднее настроение$|^новогоднее настроение(?: включаем| старт)?$|^праздник начинается$|^да будет праздник$/.test(q))return {type:"festive",on:true};
   if(/^(?:выключи|заверши|останови|отключи|погаси) новогоднее настроение$|^новогоднее настроение(?: выключаем| выключи| отдыхает| стоп)$|^праздник (?:окончен|закончен|закончился)$/.test(q))return {type:"festive",on:false};
@@ -383,6 +384,7 @@ async function verifyDeviceState(id,action,started,headers) {
   return {matching,fresh,known};
 }
 async function answerHome(intent,info) {
+  if(intent.type==="clear_context")return "Принято, сэр. Начинаем с чистого листа. Предыдущий контекст больше не использую.";
   if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
   if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы, сообщаю погоду в Балашихе и Москве и даю советы по одежде. Для умного дома скажите: список устройств, состояние освещения или протокол света, активация, название светильника. Для ёлки: запусти новогоднее настроение. Чтобы её выключить: праздник окончен. Если забудете, спросите: как включить ёлку?";
   if(intent.type==="inventory") return homeInventory(info);
@@ -476,6 +478,36 @@ const CONDITIONS={
   SLEET:"дождь со снегом",LIGHT_SNOW:"небольшой снег",SNOW:"снег",SNOWFALL:"снегопад",
   HAIL:"град",THUNDERSTORM:"гроза",THUNDERSTORM_WITH_RAIN:"гроза с дождём",THUNDERSTORM_WITH_HAIL:"гроза с градом"
 };
+
+const CONTEXT_TTL_MS=10*60*1000;
+const contextFresh=(item,at)=>Number.isFinite(item?.at)&&at>=item.at&&at-item.at<CONTEXT_TTL_MS;
+function followWeatherIntent(question,state,at){
+  const previous=state.jarvisWeatherContext;
+  if(!contextFresh(previous,at)||!Array.isArray(previous.cities)||!Array.isArray(previous.days))return null;
+  const q=normalizeHome(question);
+  // Only short follow-ups, to avoid interpreting a new unrelated request as weather.
+  if(q.split(" ").length>9||!(/^(?:а |и )?(?:завтра|сегодня|сейчас|в москве|в балашихе|в москву|в балашиху|москва|балашиха)(?: |$)/.test(q)))return null;
+  if(!/^(?:а |и )?(?:завтра|сегодня|сейчас|в москве|в балашихе|москва|балашиха)(?: (?:завтра|сегодня|сейчас|в москве|в балашихе|москва|балашиха))*$/.test(q))return null;
+  const found=Object.entries(WEATHER_CITIES).map(([id,c])=>({id,at:q.search(c.re)})).filter(x=>x.at>=0).sort((a,b)=>a.at-b.at).map(x=>x.id);
+  const cities=found.length?found:previous.cities.filter(x=>Object.hasOwn(WEATHER_CITIES,x));
+  const days=q.includes("завтра")?[1]:q.includes("сегодня")||q.includes("сейчас")?[0]:previous.days.filter(x=>x===0||x===1);
+  return cities.length&&days.length?{cities,days}:null;
+}
+function isFollowupQuestion(question){
+  const q=normalizeHome(question);
+  return /^(?:а |и )?(?:почему(?: так)?|как так|объясни подробнее|расскажи подробнее|продолжай|расскажи об этом|что это значит|как это работает|приведи пример|можешь подробнее|а если)(?:$| )/.test(q) || /^(?:а как|а что|а сколько|а если|а где|а когда|а почему|а он|а она|а это)(?:$| )/.test(q);
+}
+function safeTopic(question,entities){
+  if(typeof question!=="string"||question.length>500||/https?:|@|\d{6,}/.test(question))return "";
+  if(/(?:парол|секрет|токен|паспорт|адрес|телефон|карта|банк|счет|счёт|медицин|диагноз|лекарств|болезн|зарплат|личн[а-яё]* данн|мо[ийеяюи]+ |у меня |мне |моему |моей )/i.test(question))return "";
+  if(Array.isArray(entities)&&entities.some(e=>e?.type==="YANDEX.FIO"||(e?.type==="YANDEX.GEO"&&(e.value?.street||e.value?.house_number))))return "";
+  return question.trim().slice(0,140);
+}
+function genericTopicContext(question,state,at){
+  if(!contextFresh(state.jarvisTopic,at)||!isFollowupQuestion(question)||typeof state.jarvisTopic.q!=="string")return "";
+  return state.jarvisTopic.q.slice(0,140);
+}
+
 function weatherIntent(question,entities) {
   if(!/(?:погод[а-яё]*|прогноз\s+погод[а-яё]*|температур[а-яё]*\s+(?:на улице|за окном)|градус[а-яё]*\s+(?:сейчас|на улице|за окном)|будет ли\s+(?:снег|дождь|мороз))/i.test(question)) return null;
   if(/^(?:почему|что такое|как образу[а-яё]*|чем отлича[а-яё]*)(?=\s|$|[,.!?])/i.test(question)) return null;
@@ -620,16 +652,17 @@ async function answerWeather(intent) {
   return (ok?"Данные предоставлены Яндекс Погодой. ":"Сэр, ")+lines.map(t=>t.charAt(0).toUpperCase()+t.slice(1)).join(" ")+(rows.length?" "+weatherAdvice(rows):"");
 }
 
-async function answerQuestion(question,weather) {
+async function answerQuestion(question,weather,topicHint) {
   if(weather) return answerWeather(weather);
+  const input=topicHint?"Предыдущая тема разговора: "+topicHint+". Новый вопрос пользователя: "+question+". Ответь на уточнение, если оно относится к прошлой теме; если нет, не навязывай контекст. Не утверждай, что помнишь предыдущий ответ дословно.":question;
   let search = "";
   if (isSearchIntent(question) && process.env.SERPER_API_KEY) {
     search = await searchWeb(question,800).catch(()=> "");
   }
-  try { return await askGemini(question,[],search,3500); }
+  try { return await askGemini(input,[],search,3500); }
   catch (error) {
     if (!["GEMINI_REQUEST_FAILED","TIME_BUDGET_EXHAUSTED"].includes(error?.message) && error?.name !== "AbortError") throw error;
-    return askGemini(question,[],search,3500);
+    return askGemini(input,[],search,3500);
   }
 }
 async function waitForLiveSound(id) {
@@ -663,7 +696,7 @@ async function removeTemporaryWeatherSound(name,id) {
     if(result.result==="ok") console.log("Jarvis weather: temporary voice removed");
   } catch { console.warn("Jarvis weather: temporary voice cleanup failed"); }
 }
-async function processReply(question, pending, needsAck, weather, home) {
+async function processReply(question, pending, needsAck, weather, home, topicHint) {
   let scenario, stage = "scenario", weatherSound;
   const start = Date.now();
   try {
@@ -676,7 +709,7 @@ async function processReply(question, pending, needsAck, weather, home) {
       stage="home";
       answer=fitAliceText(await answerHome(home,info));
     } else {
-      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather)]);
+      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather,topicHint)]);
       if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
       scenario=scenarioResult.value;
       stage="gemini";
@@ -806,8 +839,9 @@ export default async function handler(req,res) {
   if(!process.env.YANDEX_IOT_TOKEN || !process.env.FISH_API_KEY || !process.env.GEMINI_API_KEY) return reply(res,"Сэр, голосовой модуль ещё не настроен.");
   const at = Date.now();
   const question = text.slice(0,1000);
-  const weather=weatherIntent(question,b.request?.nlu?.entities);
+  const weather=weatherIntent(question,b.request?.nlu?.entities)||followWeatherIntent(question,state,at);
   const home=weather?null:homeIntent(question);
+  const topicHint=weather||home?"":genericTopicContext(question,state,at);
   const pending = {name:(weather?"jarvis-weather-":"jarvis-live-")+at+"-"+randomUUID().replace(/-/g,"")+".mp3",at};
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
   const fallbackAck=validSoundId(state.jarvisAck) ? state.jarvisAck : null;
@@ -839,6 +873,15 @@ export default async function handler(req,res) {
   const selected=selectedDay||selectedWelcome||volumeTest ? null : (bank.find(x=>x.i>last) || bank[0]);
   const ack=volumeTest?.id || selectedDay?.id || selectedWelcome?.id || selected?.id || fallbackAck;
   const update={jarvisPending:pending,jarvisLastQuestionAt:at};
+  if(weather?.cities && weather?.days)update.jarvisWeatherContext={cities:weather.cities,days:weather.days,at};
+  else if(state.jarvisWeatherContext)update.jarvisWeatherContext=null;
+  if(home||weather){
+    if(state.jarvisTopic)update.jarvisTopic=null;
+  }else{
+    const topic=topicHint||safeTopic(question,b.request?.nlu?.entities);
+    if(topic)update.jarvisTopic={q:topic,at};
+    else if(state.jarvisTopic)update.jarvisTopic=null;
+  }
   if(fixed.bank.length){
     if(state.jarvisAckBank)update.jarvisAckBank=null;
     update.jarvisAckVersion=BANK_VERSION;
@@ -850,7 +893,7 @@ export default async function handler(req,res) {
   if(volumeTest)update.jarvisVolumeTestDone=true;
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
-  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home)));
+  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home,topicHint)));
   console.log("Jarvis live: job accepted");
   if(volumeTest)console.log("Jarvis volume test: selected");
   else if(selectedDay)console.log("Jarvis daytime: selected",selectedDay.i+1);
