@@ -23,6 +23,16 @@ const BANK_LINES = [
   "С удовольствием, сэр. Обрабатываю ваш запрос. Судя по нагрузке на процессор, сегодня будет интересно."
 ];
 const bankName = i => "jarvis-wait-bank-v"+(i===0?1:BANK_VERSION)+"-"+String(i+1).padStart(2,"0")+".mp3";
+const WELCOME_VERSION=1;
+const RETURN_AFTER_MS=60*60*1000;
+const WELCOME_LINES=[
+  "С возвращением, сэр. Рад снова быть полезным. Системы в штатном режиме, приступаю к вашему запросу.",
+  "Рад вас слышать, сэр. В ваше отсутствие мой процессор отдыхал. Теперь у него снова есть смысл жизни.",
+  "С возвращением, сэр. Вы как раз вовремя: реактор остыл, вычислительные мощности в вашем распоряжении.",
+  "Рад вашему возвращению, сэр. Все системы готовы, а здравый смысл по-прежнему в приоритете. Приступаю.",
+  "С возвращением, сэр. Готов к новым задачам. Посмотрим, какую часть Вселенной будем сегодня разбирать."
+];
+const welcomeName=i=>"jarvis-welcome-v"+WELCOME_VERSION+"-"+String(i+1).padStart(2,"0")+".mp3";
 const validSoundId = id => typeof id === "string" && /^[a-zA-Z0-9-]{10,100}$/.test(id);
 const soundTts = id => `<speaker audio="dialogs-upload/${SKILL}/${id}.opus">`;
 const IOT = "https://api.iot.yandex.net/v1.0";
@@ -79,44 +89,54 @@ function readyAck(sounds) {
   const match = sounds.find(s=>s.originalName === ACK_NAME && s.isProcessed === true && !s.error && validSoundId(s.id));
   return match?.id || null;
 }
-function readyBank(sounds) {
-  return BANK_LINES.flatMap((_,i)=>{
-    const hit = sounds.find(s=>s.originalName === bankName(i) && s.isProcessed === true && !s.error && validSoundId(s.id));
+function readyItems(sounds,lines,name) {
+  return lines.flatMap((_,i)=>{
+    const hit=sounds.find(s=>s.originalName===name(i) && s.isProcessed===true && !s.error && validSoundId(s.id));
     return hit ? [{i,id:hit.id}] : [];
   });
 }
-function storedBank(bank) {
-  if(bank?.version !== BANK_VERSION || !Array.isArray(bank.items)) return [];
-  const items = bank.items.filter(x=>Number.isInteger(x?.i) && x.i>=0 && x.i<BANK_LINES.length && validSoundId(x.id));
+const readyBank=sounds=>readyItems(sounds,BANK_LINES,bankName);
+const readyWelcome=sounds=>readyItems(sounds,WELCOME_LINES,welcomeName);
+function storedItems(bank,version,length) {
+  if(bank?.version!==version || !Array.isArray(bank.items)) return [];
+  const items=bank.items.filter(x=>Number.isInteger(x?.i) && x.i>=0 && x.i<length && validSoundId(x.id));
   return [...new Map(items.map(x=>[x.i,x])).values()].sort((a,b)=>a.i-b.i);
 }
+const storedBank=bank=>storedItems(bank,BANK_VERSION,BANK_LINES.length);
+const storedWelcome=bank=>storedItems(bank,WELCOME_VERSION,WELCOME_LINES.length);
 async function prepareBank() {
   const started=Date.now();
   const budget=110000;
   try {
     let sounds=await soundList(3000);
     let known=new Set(sounds.filter(s=>!s.error && validSoundId(s.id)).map(s=>s.originalName));
-    for(let i=0;i<BANK_LINES.length;i++) {
-      if(known.has(bankName(i))) continue;
-      if(Date.now()-started > budget-18000) break;
+    const assets=[
+      ...BANK_LINES.map((line,i)=>({line,name:bankName(i),group:"bank",i})),
+      ...WELCOME_LINES.map((line,i)=>({line,name:welcomeName(i),group:"welcome",i}))
+    ];
+    for(const a of assets) {
+      if(known.has(a.name)) continue;
+      if(Date.now()-started>budget-18000) break;
       try {
-        const audio=await generateFishAudio(BANK_LINES[i],6500);
-        const sound=await uploadYandexSound(SKILL,audio,6000,bankName(i));
-        known.add(bankName(i));
-        console.log("Jarvis bank: uploaded",i+1,sound.id);
+        const audio=await generateFishAudio(a.line,6500);
+        const sound=await uploadYandexSound(SKILL,audio,6000,a.name);
+        known.add(a.name);
+        console.log("Jarvis "+a.group+": uploaded",a.i+1,sound.id);
       } catch(error) {
-        console.warn("Jarvis bank: preparation stopped",i+1,error?.message === "FISH_RATE_LIMIT" ? "rate_limit" : "request_failed");
+        console.warn("Jarvis "+a.group+": preparation stopped",a.i+1,error?.message==="FISH_RATE_LIMIT" ? "rate_limit" : "request_failed");
         break;
       }
     }
-    let bank=[];
-    for(let n=0;n<6 && Date.now()-started < budget;n++) {
+    let bank=[],welcome=[];
+    for(let n=0;n<6 && Date.now()-started<budget;n++) {
       sounds=await soundList(2500);
       bank=readyBank(sounds);
-      if(bank.length===BANK_LINES.length || known.size===0) break;
+      welcome=readyWelcome(sounds);
+      if((bank.length===BANK_LINES.length && welcome.length===WELCOME_LINES.length) || known.size===0) break;
       if(n<5) await new Promise(resolve=>setTimeout(resolve,1000));
     }
     console.log("Jarvis bank: ready",bank.length,"of",BANK_LINES.length);
+    console.log("Jarvis welcome: ready",welcome.length,"of",WELCOME_LINES.length);
   } catch {
     console.warn("Jarvis bank: could not finish preparation");
   }
@@ -225,6 +245,8 @@ async function playPending(res, state) {
       if (ack) update.jarvisAck = ack;
       const bank=readyBank(sounds);
       if(bank.length) update.jarvisAckBank={version:BANK_VERSION,items:bank};
+      const welcome=readyWelcome(sounds);
+      if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
       return reply(res,"Ответ Джарвиса.",update,soundTts(matches[0].id));
     }
   } catch { console.warn("Jarvis live playback: lookup failed"); }
@@ -260,7 +282,7 @@ export default async function handler(req,res) {
     if(validPending(state.jarvisPending)) return reply(res,"Сначала дождитесь текущего ответа, сэр.");
     waitUntil(new Promise(r=>setTimeout(r,500)).then(()=>prepareBank()));
     console.log("Jarvis bank: preparation started");
-    return reply(res,"Подготовка двенадцати голосовых реплик запущена.",{jarvisBankSetupAt:Date.now()});
+    return reply(res,"Подготовка голосовых реплик и приветствий запущена.",{jarvisBankSetupAt:Date.now()});
   }
   if(isPlayback) {
     console.log("Jarvis live callback: paired",Boolean(paired),"pending",Boolean(state.jarvisPending));
@@ -279,22 +301,32 @@ export default async function handler(req,res) {
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
   const fallbackAck=validSoundId(state.jarvisAck) ? state.jarvisAck : null;
   let bank=storedBank(state.jarvisAckBank);
-  // One bounded resource lookup after setup; once cached, ordinary questions do not need it.
-  if(bank.length<BANK_LINES.length && Number.isFinite(state.jarvisBankSetupAt)) {
+  let welcome=storedWelcome(state.jarvisWelcomeBank);
+  const lastQuestion=state.jarvisLastQuestionAt;
+  const returning=!Number.isFinite(lastQuestion) || (at-lastQuestion>=RETURN_AFTER_MS);
+  if((bank.length<BANK_LINES.length || (returning && welcome.length<WELCOME_LINES.length)) && Number.isFinite(state.jarvisBankSetupAt)) {
     try {
-      const current=readyBank(await soundList(1400));
+      const sounds=await soundList(1400);
+      const current=readyBank(sounds), currentWelcome=readyWelcome(sounds);
       if(current.length) bank=current;
+      if(currentWelcome.length) welcome=currentWelcome;
     } catch { /* use last known bank */ }
   }
   const last=state.jarvisAckBank?.version===BANK_VERSION && Number.isInteger(state.jarvisAckCursor) ? state.jarvisAckCursor : -1;
-  const selected=bank.find(x=>x.i>last) || bank[0];
-  const ack=selected?.id || fallbackAck;
-  const update={jarvisPending:pending};
+  const lastWelcome=state.jarvisWelcomeBank?.version===WELCOME_VERSION && Number.isInteger(state.jarvisWelcomeCursor) ? state.jarvisWelcomeCursor : -1;
+  const selectedWelcome=returning ? (welcome.find(x=>x.i>lastWelcome) || welcome[0]) : null;
+  const selected=selectedWelcome ? null : (bank.find(x=>x.i>last) || bank[0]);
+  const ack=selectedWelcome?.id || selected?.id || fallbackAck;
+  const update={jarvisPending:pending,jarvisLastQuestionAt:at};
   if(bank.length) update.jarvisAckBank={version:BANK_VERSION,items:bank};
+  if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
+  if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
   waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack)));
   console.log("Jarvis live: job accepted");
-  if(selected) console.log("Jarvis bank: selected",selected.i+1);
-  else if (ack) console.log("Jarvis ack: custom voice selected",ack);
-  return reply(res,selected ? BANK_LINES[selected.i] : ACK_TEXT,update,ack ? soundTts(ack) : undefined);
+  if(selectedWelcome) console.log("Jarvis welcome: selected",selectedWelcome.i+1);
+  else if(selected) console.log("Jarvis bank: selected",selected.i+1);
+  else if(ack) console.log("Jarvis ack: custom voice selected",ack);
+  const waitingText=selectedWelcome ? WELCOME_LINES[selectedWelcome.i] : selected ? BANK_LINES[selected.i] : ACK_TEXT;
+  return reply(res,waitingText,update,ack ? soundTts(ack) : undefined);
 }
