@@ -195,7 +195,11 @@ function homeIntent(question) {
      /^(?:какие|какими)\s+(?:умные|умными)?\s*устройств[а-я]*\s+(?:у меня|ты|есть|подключен|доступн|можешь)[а-я\s-]*$/.test(q))return {type:"inventory"};
   if(/^(?:список|назови|перечисли|какие есть)\s+(?:доступных\s+)?сценари[а-я]*$/.test(q))return {type:"scenes"};
   if(/^(?:какой|где)\s+(?:сейчас\s+)?свет\s+(?:сейчас\s+)?включен$|^состояние освещения$|^проверь освещение$/.test(q))return {type:"light_status"};
-  // A distinct skill-specific command avoids the native assistant intercepting an ordinary light command.
+  // Natural phrases target only the specifically authorized tree outlet.
+  const festiveText=canonicalHome(q).replace(/^(?:давай|пожалуйста) /,"").replace(/ пожалуйста$/,"");
+  if(/^(?:включаем|включим|включи|зажигаем|зажжем|зажги) (?:новогоднюю )?елка(?: в гостиная)?$|^елка (?:включаем|включим|зажигаем|зажжем)$|^пусть елка горит$|^пора зажигать елка$/.test(festiveText))return {type:"festive",on:true};
+  if(/^(?:выключаем|выключим|выключи|гасим|погасим|погаси) (?:новогоднюю )?елка(?: в гостиная)?$|^елка (?:выключаем|выключим|гасим|погасим)$|^пусть елка отдыхает$|^пора гасить елка$/.test(festiveText))return {type:"festive",on:false};
+  // Legacy unique command remains usable if the native assistant intercepts a phrase.
   if(/^(?:активируй |запусти )?(?:новогодний|праздничный) протокол(?: старт| активация)?$/.test(q))return {type:"festive",on:true};
   if(/^(?:заверши|останови|деактивируй) (?:новогодний|праздничный) протокол$|^(?:новогодний|праздничный) протокол (?:стоп|деактивация)$/.test(q))return {type:"festive",on:false};
   const protocol=q.match(/^протокол (?:света|освещения) (активация|деактивация) (.+)$/);
@@ -297,8 +301,8 @@ async function answerHome(intent,info) {
   console.log("Jarvis home: light action",ok?"DONE":"NOT_CONFIRMED",typeof result.request_id==="string"?result.request_id.slice(0,80):"");
   if(!ok)return successful.length?"Сэр, команда выполнена только для части светильников. Проверьте остальные.":"Сэр, умный дом не подтвердил выполнение команды. Проверьте устройство.";
   if(intent.type==="festive")return intent.on?
-    "Новогодний протокол активирован, сэр. Питание ёлки включено. Полагаю, даже реактор позавидует этому сиянию.":
-    "Новогодний протокол завершён, сэр. Ёлка переведена в режим ожидания. Праздничное настроение оставляю включённым.";
+    "Ёлка включена, сэр. Полагаю, даже реактор позавидует этому сиянию.":
+    "Ёлка выключена, сэр. Праздничное настроение оставляю включённым.";
   return intent.type==="light_power"?
     (intent.on?"Готово, сэр. Освещение активировано. ":"Выполнено, сэр. Освещение переведено в режим ожидания. ")+cleanName(data.name)+(intent.on?" включено.":" выключено."):
     "Готово, сэр. Яркость устройства "+cleanName(data.name)+" установлена на "+intent.value+" процентов.";
