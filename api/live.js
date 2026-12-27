@@ -34,6 +34,31 @@ const WELCOME_LINES=[
   "С возвращением, сэр. Готов к новым задачам. Посмотрим, какую часть Вселенной будем сегодня разбирать."
 ];
 const welcomeName=i=>"jarvis-welcome-v"+WELCOME_VERSION+"-"+String(i+1).padStart(2,"0")+".wav";
+const DAY_LINES=[
+  "Доброе утро, сэр. Все системы готовы к новому дню. Начнём с вашего запроса.",
+  "Доброе утро. Дела не ждут, а вычислительные мощности уже в строю. Приступаю.",
+  "Добрый день, сэр. Системы работают в штатном режиме. Давайте займёмся интересной задачей.",
+  "Приветствую. День уже в разгаре, но мои вычислительные мощности ещё не просили обеденного перерыва.",
+  "Добрый вечер, сэр. Основные системы на месте, энтузиазм тоже. Готов к выполнению вашего запроса.",
+  "Добрый вечер. Пора завершить день красиво. Приступаю к обработке вопроса.",
+  "Доброй ночи, сэр. Ночной режим не помешает вычислениям. Постараюсь ответить без лишнего шума.",
+  "Не спится, сэр? Могу предложить несколько вычислительных циклов вместо овец. Приступаю к вашему запросу."
+];
+const dayGreetingName=i=>"jarvis-daytime-v1-"+String(i+1).padStart(2,"0")+".wav";
+function localTimeInfo(ms,timeZone){
+  try{
+    const parts=new Intl.DateTimeFormat("en-CA",{timeZone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",hourCycle:"h23"}).formatToParts(new Date(ms));
+    const get=type=>parts.find(p=>p.type===type)?.value;
+    return {date:[get("year"),get("month"),get("day")].join("-"),hour:Number(get("hour"))};
+  }catch{return null;}
+}
+function timeGreetingChoices(at,timezone){
+  const info=localTimeInfo(at,timezone)||localTimeInfo(at,"Europe/Moscow");
+  if(!info)return [4,5];
+  const base=info.hour>=5&&info.hour<12?0:info.hour>=12&&info.hour<18?2:info.hour>=18&&info.hour<23?4:6;
+  const parity=Number(info.date.slice(-2))%2;
+  return parity?[base+1,base]:[base,base+1];
+}
 const validSoundId = id => typeof id === "string" && /^[a-zA-Z0-9-]{10,100}$/.test(id);
 const soundTts = id => `<speaker audio="dialogs-upload/${SKILL}/${id}.opus">`;
 const IOT = "https://api.iot.yandex.net/v1.0";
@@ -103,6 +128,7 @@ function readyItems(sounds,lines,name) {
 }
 const readyBank=sounds=>readyItems(sounds,BANK_LINES,bankName);
 const readyWelcome=sounds=>readyItems(sounds,WELCOME_LINES,welcomeName);
+const readyDaytime=sounds=>readyItems(sounds,DAY_LINES,dayGreetingName);
 function storedItems(bank,version,length) {
   if(bank?.version!==version || !Array.isArray(bank.items)) return [];
   const items=bank.items.filter(x=>Number.isInteger(x?.i) && x.i>=0 && x.i<length && validSoundId(x.id));
@@ -110,6 +136,13 @@ function storedItems(bank,version,length) {
 }
 const storedBank=bank=>storedItems(bank,BANK_VERSION,BANK_LINES.length);
 const storedWelcome=bank=>storedItems(bank,WELCOME_VERSION,WELCOME_LINES.length);
+function fixedVoiceBank() {
+  try {
+    const data=JSON.parse(process.env.JARVIS_FIXED_VOICE_BANK||"{}");
+    const bank=storedBank(data.bank),welcome=storedWelcome(data.welcome);
+    return {bank:bank.length===BANK_LINES.length?bank:[],welcome:welcome.length===WELCOME_LINES.length?welcome:[]};
+  }catch{return {bank:[],welcome:[]};}
+}
 
 function normalizeWaitingWav(input) {
   // Fish Audio WAV is little-endian PCM16 mono. Preserve the format and prevent clipping.
@@ -192,7 +225,8 @@ async function prepareBank() {
     let known=new Set(sounds.filter(s=>!s.error && validSoundId(s.id)).map(s=>s.originalName));
     const assets=[
       ...BANK_LINES.map((line,i)=>({line,name:bankName(i),group:"bank",i})),
-      ...WELCOME_LINES.map((line,i)=>({line,name:welcomeName(i),group:"welcome",i}))
+      ...WELCOME_LINES.map((line,i)=>({line,name:welcomeName(i),group:"welcome",i})),
+      ...DAY_LINES.map((line,i)=>({line,name:dayGreetingName(i),group:"daytime",i}))
     ];
     for(const a of assets) {
       if(known.has(a.name)) continue;
@@ -208,16 +242,18 @@ async function prepareBank() {
         break;
       }
     }
-    let bank=[],welcome=[];
+    let bank=[],welcome=[],daytime=[];
     for(let n=0;n<6 && Date.now()-started<budget;n++) {
       sounds=await soundList(2500);
       bank=readyBank(sounds);
       welcome=readyWelcome(sounds);
-      if((bank.length===BANK_LINES.length && welcome.length===WELCOME_LINES.length) || known.size===0) break;
+      daytime=readyDaytime(sounds);
+      if((bank.length===BANK_LINES.length && welcome.length===WELCOME_LINES.length && daytime.length===DAY_LINES.length) || known.size===0) break;
       if(n<5) await new Promise(resolve=>setTimeout(resolve,1000));
     }
     console.log("Jarvis bank: ready",bank.length,"of",BANK_LINES.length);
     console.log("Jarvis welcome: ready",welcome.length,"of",WELCOME_LINES.length);
+    console.log("Jarvis daytime: ready",daytime.length,"of",DAY_LINES.length);
   } catch {
     console.warn("Jarvis bank: could not finish preparation");
   }
@@ -697,10 +733,21 @@ async function playPending(res, state) {
       const ack = readyAck(sounds);
       const update = {jarvisPending:null};
       if (ack) update.jarvisAck = ack;
-      const bank=readyBank(sounds);
-      if(bank.length) update.jarvisAckBank={version:BANK_VERSION,items:bank};
-      const welcome=readyWelcome(sounds);
-      if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
+      const fixed=fixedVoiceBank();
+      if(fixed.bank.length){
+        if(state.jarvisAckBank)update.jarvisAckBank=null;
+        update.jarvisAckVersion=BANK_VERSION;
+      }else{
+        const bank=readyBank(sounds);
+        if(bank.length)update.jarvisAckBank={version:BANK_VERSION,items:bank};
+      }
+      if(fixed.welcome.length){
+        if(state.jarvisWelcomeBank)update.jarvisWelcomeBank=null;
+        update.jarvisWelcomeVersion=WELCOME_VERSION;
+      }else{
+        const welcome=readyWelcome(sounds);
+        if(welcome.length)update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
+      }
       return reply(res,"Ответ Джарвиса.",update,soundTts(matches[0].id));
     }
   } catch { console.warn("Jarvis live playback: lookup failed"); }
@@ -764,38 +811,52 @@ export default async function handler(req,res) {
   const pending = {name:(weather?"jarvis-weather-":"jarvis-live-")+at+"-"+randomUUID().replace(/-/g,"")+".mp3",at};
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
   const fallbackAck=validSoundId(state.jarvisAck) ? state.jarvisAck : null;
-  let bank=storedBank(state.jarvisAckBank);
-  let welcome=storedWelcome(state.jarvisWelcomeBank);
+  const fixed=fixedVoiceBank();
+  let bank=fixed.bank.length?fixed.bank:storedBank(state.jarvisAckBank);
+  let welcome=fixed.welcome.length?fixed.welcome:storedWelcome(state.jarvisWelcomeBank);
   const lastQuestion=state.jarvisLastQuestionAt;
   const returning=!Number.isFinite(lastQuestion) || (at-lastQuestion>=RETURN_AFTER_MS);
+  const zone=typeof b.meta?.timezone==="string"&&localTimeInfo(at,b.meta.timezone)?b.meta.timezone:"Europe/Moscow";
+  const firstToday=!Number.isFinite(lastQuestion)||localTimeInfo(lastQuestion,zone)?.date!==localTimeInfo(at,zone)?.date;
+  const preview=Number.isFinite(state.jarvisBankSetupAt)&&(!Number.isFinite(lastQuestion)||state.jarvisBankSetupAt>lastQuestion)&&at-state.jarvisBankSetupAt<30*60*1000;
+  const wantsDaytime=firstToday||preview;
   const volumeRequested=Number.isFinite(state.jarvisVolumeTestAt)&&at-state.jarvisVolumeTestAt<30*60*1000&&!state.jarvisVolumeTestDone;
-  let volumeTest=null;
-  if(volumeRequested||((bank.length<BANK_LINES.length || (returning && welcome.length<WELCOME_LINES.length)) && Number.isFinite(state.jarvisBankSetupAt))) {
+  let volumeTest=null,daytime=[];
+  if(volumeRequested||wantsDaytime||((bank.length<BANK_LINES.length || (returning && welcome.length<WELCOME_LINES.length)) && Number.isFinite(state.jarvisBankSetupAt))) {
     try {
       const sounds=await soundList(1400);
       const current=readyBank(sounds), currentWelcome=readyWelcome(sounds);
       if(current.length) bank=current;
       if(currentWelcome.length) welcome=currentWelcome;
       if(volumeRequested) volumeTest=sounds.find(s=>s.originalName===VOLUME_TEST_NAME&&s.isProcessed===true&&!s.error&&validSoundId(s.id))||null;
+      if(wantsDaytime)daytime=readyDaytime(sounds);
     } catch { /* use last known bank */ }
   }
-  const last=state.jarvisAckBank?.version===BANK_VERSION && Number.isInteger(state.jarvisAckCursor) ? state.jarvisAckCursor : -1;
-  const lastWelcome=state.jarvisWelcomeBank?.version===WELCOME_VERSION && Number.isInteger(state.jarvisWelcomeCursor) ? state.jarvisWelcomeCursor : -1;
-  const selectedWelcome=returning&&!volumeTest ? (welcome.find(x=>x.i>lastWelcome) || welcome[0]) : null;
-  const selected=selectedWelcome||volumeTest ? null : (bank.find(x=>x.i>last) || bank[0]);
-  const ack=volumeTest?.id || selectedWelcome?.id || selected?.id || fallbackAck;
+  const last=(state.jarvisAckVersion===BANK_VERSION||state.jarvisAckBank?.version===BANK_VERSION) && Number.isInteger(state.jarvisAckCursor) ? state.jarvisAckCursor : -1;
+  const lastWelcome=(state.jarvisWelcomeVersion===WELCOME_VERSION||state.jarvisWelcomeBank?.version===WELCOME_VERSION) && Number.isInteger(state.jarvisWelcomeCursor) ? state.jarvisWelcomeCursor : -1;
+  const selectedDay=wantsDaytime&&!volumeTest ? timeGreetingChoices(at,zone).map(i=>daytime.find(x=>x.i===i)).find(Boolean) : null;
+  const selectedWelcome=returning&&!volumeTest&&!selectedDay ? (welcome.find(x=>x.i>lastWelcome) || welcome[0]) : null;
+  const selected=selectedDay||selectedWelcome||volumeTest ? null : (bank.find(x=>x.i>last) || bank[0]);
+  const ack=volumeTest?.id || selectedDay?.id || selectedWelcome?.id || selected?.id || fallbackAck;
   const update={jarvisPending:pending,jarvisLastQuestionAt:at};
-  if(bank.length) update.jarvisAckBank={version:BANK_VERSION,items:bank};
-  if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
+  if(fixed.bank.length){
+    if(state.jarvisAckBank)update.jarvisAckBank=null;
+    update.jarvisAckVersion=BANK_VERSION;
+  }else if(bank.length)update.jarvisAckBank={version:BANK_VERSION,items:bank};
+  if(fixed.welcome.length){
+    if(state.jarvisWelcomeBank)update.jarvisWelcomeBank=null;
+    update.jarvisWelcomeVersion=WELCOME_VERSION;
+  }else if(welcome.length)update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
   if(volumeTest)update.jarvisVolumeTestDone=true;
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
   waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home)));
   console.log("Jarvis live: job accepted");
   if(volumeTest)console.log("Jarvis volume test: selected");
+  else if(selectedDay)console.log("Jarvis daytime: selected",selectedDay.i+1);
   else if(selectedWelcome) console.log("Jarvis welcome: selected",selectedWelcome.i+1);
   else if(selected) console.log("Jarvis bank: selected",selected.i+1);
   else if(ack) console.log("Jarvis ack: custom voice selected",ack);
-  const waitingText=volumeTest?BANK_LINES[0]:selectedWelcome ? WELCOME_LINES[selectedWelcome.i] : selected ? BANK_LINES[selected.i] : ACK_TEXT;
+  const waitingText=volumeTest?BANK_LINES[0]:selectedDay?DAY_LINES[selectedDay.i]:selectedWelcome ? WELCOME_LINES[selectedWelcome.i] : selected ? BANK_LINES[selected.i] : ACK_TEXT;
   return reply(res,waitingText,update,ack ? soundTts(ack) : undefined);
 }
