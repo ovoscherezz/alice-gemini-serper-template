@@ -50,7 +50,7 @@ function keyFrom(req) {
 }
 const proof = (user, app) => createHmac("sha256", process.env.JARVIS_LIVE_WEBHOOK_KEY).update(JSON.stringify([user,app])).digest("hex");
 function validPending(p) {
-  return typeof p?.name === "string" && /^jarvis-live-\d{13}-[0-9a-f]{32}\.mp3$/.test(p.name) &&
+  return typeof p?.name === "string" && /^jarvis-(?:live|weather)-\d{13}-[0-9a-f]{32}\.mp3$/.test(p.name) &&
     Number.isFinite(p.at) && Date.now() >= p.at - 5000 && Date.now()-p.at < TTL;
 }
 function pairMatches(body, words) {
@@ -159,7 +159,163 @@ async function ensureAck() {
     console.warn("Jarvis ack: preparation failed; using standard acknowledgement");
   }
 }
-async function answerQuestion(question) {
+
+const WEATHER_CITIES={
+  balashikha:{label:"Балашиха",where:"в Балашихе",lat:55.79479,lon:37.94794,re:/балаших[а-яё]*/i},
+  moscow:{label:"Москва",where:"в Москве",lat:55.75204,lon:37.61781,re:/москв[а-яё]*/i}
+};
+const CONDITIONS={
+  CLEAR:"ясно",PARTLY_CLOUDY:"малооблачно",CLOUDY:"облачно",OVERCAST:"пасмурно",
+  LIGHT_RAIN:"небольшой дождь",RAIN:"дождь",HEAVY_RAIN:"сильный дождь",SHOWERS:"ливень",
+  SLEET:"дождь со снегом",LIGHT_SNOW:"небольшой снег",SNOW:"снег",SNOWFALL:"снегопад",
+  HAIL:"град",THUNDERSTORM:"гроза",THUNDERSTORM_WITH_RAIN:"гроза с дождём",THUNDERSTORM_WITH_HAIL:"гроза с градом"
+};
+function weatherIntent(question,entities) {
+  if(!/(?:погод[а-яё]*|прогноз\s+погод[а-яё]*|температур[а-яё]*\s+(?:на улице|за окном)|градус[а-яё]*\s+(?:сейчас|на улице|за окном)|будет ли\s+(?:снег|дождь|мороз))/i.test(question)) return null;
+  if(/^(?:почему|что такое|как образу[а-яё]*|чем отлича[а-яё]*)(?=\s|$|[,.!?])/i.test(question)) return null;
+  const order=Object.entries(WEATHER_CITIES).map(([id,c])=>({id,at:question.search(c.re)})).filter(x=>x.at>=0).sort((a,b)=>a.at-b.at).map(x=>x.id);
+  const geos=Array.isArray(entities)?entities.filter(e=>e?.type==="YANDEX.GEO" && typeof e.value?.city==="string"): [];
+  const unknown=geos.some(e=>!Object.values(WEATHER_CITIES).some(c=>c.re.test(e.value.city)));
+  if(unknown) return {error:"Сэр, пока подключены только Балашиха и Москва. Для другого города потребуется добавить его координаты."};
+  if(!order.length) {
+    for(const e of geos) for(const [id,c] of Object.entries(WEATHER_CITIES)) if(c.re.test(e.value.city) && !order.includes(id)) order.push(id);
+  }
+  // An unrecognized explicit place must not silently fall back to the home city.
+  if(!order.length && /(?:погод[а-яё]*|прогноз)\s+(?:в|на)\s+(?!(?:сегодня|завтра|утро|вечер|день|ночь|недел[а-яё]*|выходн[а-яё]*|улице|целый|ближайш[а-яё]*|весь|остаток|течени[а-яё]*)(?=\s|$|[,.!?]))[а-яё]{3,}/i.test(question)) return {error:"Сэр, пока подключены Балашиха и Москва. Уточните, для какого из этих городов нужен прогноз."};
+  if(/послезавтра|на\s+недел[а-яё]*|на\s+месяц|через\s+(?:два|три|четыре|пять|шесть|семь|\d+)\s+(?:дн|сут)/i.test(question)) return {error:"Сэр, наш тариф Яндекс Погоды предоставляет прогноз только на сегодня и завтра."};
+  const wantsTomorrow=/завтра(?![а-яё])/i.test(question);
+  const wantsToday=!wantsTomorrow || /сегодня(?![а-яё])/i.test(question);
+  if(!order.length) {
+    const home=process.env.JARVIS_HOME_CITY;
+    if(!Object.hasOwn(WEATHER_CITIES,home || "")) return {error:"Сэр, уточните город: Балашиха или Москва."};
+    order.push(home);
+  }
+  return {cities:order,days:[...(wantsToday?[0]:[]),...(wantsTomorrow?[1]:[])]};
+}
+const weatherNumber=x=>Number.isFinite(x) ? Math.round(x) : null;
+function tempSpeech(x) {
+  const n=weatherNumber(x);if(n===null) return null;
+  const a=Math.abs(n), end=a%10, teens=a%100>=11 && a%100<=14;
+  const unit=teens||end===0||end>=5?"градусов":end===1?"градус":"градуса";
+  return (n<0?"минус ":n>0?"плюс ":"")+a+" "+unit;
+}
+function windSpeech(x) {
+  const n=weatherNumber(x);if(n===null)return null;
+  const end=n%10, teens=n%100>=11&&n%100<=14;
+  return n+" "+(teens||end===0||end>=5?"метров":end===1?"метр":"метра")+" в секунду";
+}
+function moscowDate(date) {
+  const d=new Date(date);
+  if(!Number.isFinite(d.getTime())) return "";
+  const parts=new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Moscow",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(d);
+  return ["year","month","day"].map(type=>parts.find(p=>p.type===type)?.value || "").join("-");
+}
+const dayDate=x=>typeof x==="string" && /^\d{4}-\d{2}-\d{2}$/.test(x)?x:moscowDate(x);
+function observedConditions(rows) {
+  return rows.map(x=>typeof x?.condition==="string"?x.condition.toUpperCase():"").filter(x=>CONDITIONS[x]);
+}
+function likelyCondition(rows) {
+  const codes=observedConditions(rows);
+  const counts=new Map();
+  for(const c of codes) counts.set(c,(counts.get(c)||0)+1);
+  return [...counts].sort((a,b)=>b[1]-a[1])[0]?.[0] || "";
+}
+function forecastRows(day) {
+  const hours=Array.isArray(day?.hours)?day.hours.filter(h=>h && typeof h==="object"):[];
+  return {hours,parts:[day?.summary?.day,day?.summary?.night].filter(Boolean)};
+}
+function temperatureRange(rows,parts) {
+  const numbers=[...rows.map(x=>x.temperature),...parts.flatMap(x=>[x.minTemperature,x.maxTemperature])].filter(Number.isFinite);
+  return numbers.length ? [Math.min(...numbers),Math.max(...numbers)] : null;
+}
+function formatDay(data,city,offset,only) {
+  const serverMs=Date.parse(data.serverTime);
+  const nowMs=Number.isFinite(serverMs)?serverMs:Date.now();
+  // Both supported cities use Europe/Moscow. Select the requested local calendar date.
+  const dayKey=moscowDate(nowMs+offset*86400000);
+  const days=Array.isArray(data.weatherByPoint?.forecast?.days)?data.weatherByPoint.forecast.days:[];
+  const day=days.find(x=>dayDate(x?.time)===dayKey);
+  const now=data.weatherByPoint?.now;
+  let statements=[],adviceRows=[];
+  if(offset===0 && now && Number.isFinite(now.temperature)){
+    const info=["сейчас "+tempSpeech(now.temperature)];
+    if(Number.isFinite(now.feelsLike)) info.push("ощущается как "+tempSpeech(now.feelsLike));
+    if(CONDITIONS[now.condition]) info.push(CONDITIONS[now.condition]);
+    if(Number.isFinite(now.windSpeed)) info.push("ветер "+windSpeech(now.windSpeed));
+    statements.push(city.where+" "+info.join(", "));
+    adviceRows.push(now);
+  }
+  if(day){
+    const {hours,parts}=forecastRows(day);
+    const range=temperatureRange(hours,parts);
+    let summary=[];
+    if(range) summary.push("температура от "+tempSpeech(range[0]).replace(/ градус(?:а|ов)?$/,"")+" до "+tempSpeech(range[1]).replace(/ градус(?:а|ов)?$/,"")+" градусов");
+    const relevant=offset===0?hours.filter(h=>Date.parse(h.time)>=nowMs):hours;
+    const relevantRows=relevant.length?relevant:parts;
+    const main=likelyCondition(relevantRows);
+    if(main)summary.push(CONDITIONS[main]);
+    const maxWind=relevantRows.map(x=>x.windSpeed).filter(Number.isFinite);
+    if(maxWind.length)summary.push("ветер до "+Math.round(Math.max(...maxWind))+" метров в секунду");
+    const precipitation=observedConditions(relevantRows);
+    if(precipitation.some(x=>/SNOW|SLEET/.test(x)) && !/SNOW|SLEET/.test(main)) summary.push("возможен снег");
+    else if(precipitation.some(x=>/RAIN|SHOWERS|THUNDERSTORM|HAIL/.test(x)) && !/RAIN|SHOWERS|THUNDERSTORM|HAIL/.test(main)) summary.push("возможны осадки");
+    if(summary.length)statements.push((offset===1?"Завтра "+city.where:statements.length?"Прогноз на сегодня":"Сегодня "+city.where)+": "+summary.join(", "));
+    adviceRows.push(...relevantRows);
+  }
+  if(!statements.length) return {text:city.where+" данные на запрошенный день пока недоступны",rows:[]};
+  if(!day)statements.push("прогноз на день не получен");
+  return {text:statements.join(". ")+".",rows:adviceRows};
+}
+function weatherAdvice(rows) {
+  const actual=rows.map(x=>Number.isFinite(x.feelsLike)?x.feelsLike:x.temperature).filter(Number.isFinite);
+  const conditions=observedConditions(rows);
+  const wind=rows.map(x=>x.windSpeed).filter(Number.isFinite);
+  const min=actual.length?Math.min(...actual):null,max=actual.length?Math.max(...actual):null;
+  const wet=conditions.some(c=>/RAIN|SHOWERS|SLEET|THUNDERSTORM/.test(c));
+  const snow=conditions.some(c=>/SNOW|SLEET/.test(c));
+  let advice=[];
+  if(min!==null && min<=-10) advice.push("Сэр, зимняя куртка не обсуждается. Шапка и перчатки тоже входят в комплект");
+  else if(min!==null && min<=0) advice.push("Сэр, мой расчёт показывает: тёплая куртка и шапка будут весьма разумной инвестицией");
+  else if(min!==null && min<=8) advice.push("Сэр, рекомендую одеться потеплее: лучше снять лишний слой, чем включать режим заморозки");
+  else if(max!==null && max>=28) advice.push("Сэр, лёгкая одежда и бутылка воды не помешают");
+  else if(min!==null) advice.push("Сэр, одежда по сезону вполне подойдёт");
+  if(wind.length && Math.max(...wind)>=8) advice.push("Выбирайте ветрозащитную одежду");
+  if(wet) advice.push(wind.length && Math.max(...wind)>=8?"Непромокаемая куртка будет надёжнее зонта":"Зонт будет полезнее большинства гаджетов");
+  else if(snow) advice.push("И обувь с хорошим сцеплением не помешает");
+  return advice.length?advice.join(". ")+".":"";
+}
+async function yandexWeather(city) {
+  const key=process.env.YANDEX_WEATHER_KEY;
+  if(!key)throw Error("WEATHER_KEY_MISSING");
+  const fields="temperature feelsLike condition windSpeed";
+  const query="{ serverTime weatherByPoint(request:{lat:"+city.lat+",lon:"+city.lon+"}) { now { "+fields+" } forecast { days { time hours { time "+fields+" } summary { day { minTemperature maxTemperature feelsLike condition windSpeed } night { minTemperature maxTemperature feelsLike condition windSpeed } } } } } }";
+  const started=Date.now();
+  const data=await json("https://api.weather.yandex.ru/graphql/query",{method:"POST",headers:{"X-Yandex-Weather-Key":key,"Content-Type":"application/json"},body:JSON.stringify({query})},6500);
+  if(Array.isArray(data.errors)&&data.errors.length) throw Error("WEATHER_API_ERROR");
+  if(!data.data?.weatherByPoint)throw Error("WEATHER_NO_DATA");
+  console.log("Jarvis weather: data received",Date.now()-started);
+  return data.data;
+}
+async function answerWeather(intent) {
+  if(intent.error)return intent.error;
+  const fetched=await Promise.allSettled(intent.cities.map(id=>yandexWeather(WEATHER_CITIES[id])));
+  let lines=[],rows=[];
+  for(let i=0;i<intent.cities.length;i++){
+    const city=WEATHER_CITIES[intent.cities[i]],result=fetched[i];
+    if(result.status!=="fulfilled"){
+      const msg=result.reason?.message;
+      console.warn("Jarvis weather: unavailable",/^(?:HTTP_\d+|WEATHER_[A-Z_]+)$/.test(msg||"")?msg:"REQUEST_FAILED");
+      lines.push(city.where+" пока не удалось получить актуальные данные Яндекс Погоды.");
+      continue;
+    }
+    for(const offset of intent.days){const f=formatDay(result.value,city,offset);lines.push(f.text);rows.push(...f.rows);}
+  }
+  const ok=fetched.some(r=>r.status==="fulfilled");
+  return (ok?"Данные предоставлены Яндекс Погодой. ":"Сэр, ")+lines.map(t=>t.charAt(0).toUpperCase()+t.slice(1)).join(" ")+(rows.length?" "+weatherAdvice(rows):"");
+}
+
+async function answerQuestion(question,weather) {
+  if(weather) return answerWeather(weather);
   let search = "";
   if (isSearchIntent(question) && process.env.SERPER_API_KEY) {
     search = await searchWeb(question,800).catch(()=> "");
@@ -189,13 +345,25 @@ async function waitForLiveSound(id) {
   }
   return false;
 }
-async function processReply(question, pending, needsAck) {
-  let scenario, stage = "scenario";
+async function removeTemporaryWeatherSound(name,id) {
+  if(!/^jarvis-weather-\d{13}-[0-9a-f]{32}\.mp3$/.test(name) || !validSoundId(id)) return;
+  try {
+    // Verify the exact newly created resource before deleting it; never touch other sounds.
+    const headers={Authorization:"OAuth "+process.env.YANDEX_OAUTH_TOKEN};
+    const url=DIALOG+"/"+encodeURIComponent(id);
+    const info=await json(url,{headers},3000);
+    if(info.sound?.originalName!==name || info.sound?.id!==id) return;
+    const result=await json(url,{method:"DELETE",headers},3000);
+    if(result.result==="ok") console.log("Jarvis weather: temporary voice removed");
+  } catch { console.warn("Jarvis weather: temporary voice cleanup failed"); }
+}
+async function processReply(question, pending, needsAck, weather) {
+  let scenario, stage = "scenario", weatherSound;
   const start = Date.now();
   try {
     const timing = {};
     // These are independent network calls. Both must finish before producing the audio.
-    const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question)]);
+    const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather)]);
     if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
     scenario = scenarioResult.value;
     stage = "gemini";
@@ -210,6 +378,7 @@ async function processReply(question, pending, needsAck) {
     step=Date.now();
     const sound = await uploadYandexSound(SKILL,audio,12000,pending.name);
     timing.uploadMs=Date.now()-step;
+    if(weather && pending.name.startsWith("jarvis-weather-")) weatherSound=sound.id;
     stage = "processing";
     step=Date.now();
     if(sound.isProcessed !== true && !(await waitForLiveSound(sound.id))) throw new Error("NOT_READY");
@@ -229,6 +398,13 @@ async function processReply(question, pending, needsAck) {
     // Never retry an uncertain launch.
     if(scenario && stage !== "launch" && validPending(pending)) {
       try { await launch(scenario); } catch { console.warn("Jarvis live failure notification rejected"); }
+    }
+  } finally {
+    // Weather is live data, not a reusable answer cache. Retain the single-use clip
+    // only long enough for playback and an ordinary retry within the pending TTL.
+    if(weatherSound) {
+      await new Promise(resolve=>setTimeout(resolve,130000));
+      await removeTemporaryWeatherSound(pending.name,weatherSound);
     }
   }
 }
@@ -296,8 +472,9 @@ export default async function handler(req,res) {
   if(validPending(state.jarvisPending)) return reply(res,"Сэр, предыдущий ответ ещё готовится.");
   if(!process.env.YANDEX_IOT_TOKEN || !process.env.FISH_API_KEY || !process.env.GEMINI_API_KEY) return reply(res,"Сэр, голосовой модуль ещё не настроен.");
   const at = Date.now();
-  const pending = { name:"jarvis-live-"+at+"-"+randomUUID().replace(/-/g,"")+".mp3", at };
   const question = text.slice(0,1000);
+  const weather=weatherIntent(question,b.request?.nlu?.entities);
+  const pending = {name:(weather?"jarvis-weather-":"jarvis-live-")+at+"-"+randomUUID().replace(/-/g,"")+".mp3",at};
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
   const fallbackAck=validSoundId(state.jarvisAck) ? state.jarvisAck : null;
   let bank=storedBank(state.jarvisAckBank);
@@ -322,7 +499,7 @@ export default async function handler(req,res) {
   if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
-  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack)));
+  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather)));
   console.log("Jarvis live: job accepted");
   if(selectedWelcome) console.log("Jarvis welcome: selected",selectedWelcome.i+1);
   else if(selected) console.log("Jarvis bank: selected",selected.i+1);
