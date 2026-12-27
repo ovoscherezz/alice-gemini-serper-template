@@ -223,7 +223,8 @@ async function checkYandexConnection(timeoutMs) {
   return data;
 }
 
-async function generateFishAudio(text, timeoutMs) {
+async function generateFishAudio(text, timeoutMs, options = {}) {
+  const format = options.format === "wav" ? "wav" : "mp3";
   const key = process.env.FISH_API_KEY;
 
   if (!key) {
@@ -255,7 +256,8 @@ async function generateFishAudio(text, timeoutMs) {
         body: JSON.stringify({
           text,
           reference_id: FISH_VOICE_ID,
-          format: "mp3"
+          format,
+          ...(format === "wav" ? {sample_rate:24000} : {})
         }),
         signal: controller.signal
       }
@@ -349,7 +351,7 @@ async function uploadYandexSound(
 
   form.append(
     "file",
-    new Blob([audioBuffer], { type: "audio/mpeg" }),
+    new Blob([audioBuffer], { type: filename.endsWith(".wav") ? "audio/wav" : "audio/mpeg" }),
     filename
   );
 
