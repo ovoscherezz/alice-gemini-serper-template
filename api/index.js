@@ -1084,10 +1084,16 @@ export default async function handler(req, res) {
     body?.session?.skill_id || ""
   ).trim();
 
-  if (/^(воспроизведи тестовый ответ)[.!?]*$/i.test(text)) {
+  // Alice may normalize inflection and include its activation phrase.
+  const testCommand = [body?.request?.command, body?.request?.original_utterance]
+    .some(value => typeof value === "string" &&
+      /(?:воспроизв[а-яё]*|проигр[а-яё]*|озвуч[а-яё]*)[\s\S]{0,80}тестов[а-яё]*\s+ответ[а-яё]*/i.test(value));
+  if (testCommand) {
+    console.log("Jarvis cloud test: playback command recognized");
     try {
       const id = await latestTestAudio(skillId);
       if (id) {
+        console.log("Jarvis cloud test: fresh audio selected", id);
         const result = audioResponse("Тестовый ответ Джарвиса.", skillId, id, []);
         result.response.end_session = true;
         return res.status(200).json(result);
@@ -1095,6 +1101,7 @@ export default async function handler(req, res) {
     } catch (error) {
       console.warn("Jarvis cloud test playback failed:", error?.name || "error");
     }
+    console.warn("Jarvis cloud test: no ready fresh audio");
     return res.status(200).json(aliceResponse("Свежий тестовый ответ ещё не готов.", true, []));
   }
 
