@@ -81,34 +81,69 @@ async function ensureAck() {
     console.warn("Jarvis ack: preparation failed; using standard acknowledgement");
   }
 }
+async function answerQuestion(question) {
+  let search = "";
+  if (isSearchIntent(question) && process.env.SERPER_API_KEY) {
+    search = await searchWeb(question,800).catch(()=> "");
+  }
+  try { return await askGemini(question,[],search,3500); }
+  catch (error) {
+    if (!["GEMINI_REQUEST_FAILED","TIME_BUDGET_EXHAUSTED"].includes(error?.message) && error?.name !== "AbortError") throw error;
+    return askGemini(question,[],search,3500);
+  }
+}
+async function waitForLiveSound(id) {
+  if (!validSoundId(id)) return false;
+  const deadline = Date.now()+12000;
+  while (Date.now() < deadline-200) {
+    let delay = 600;
+    try {
+      const result = await json(DIALOG+"/"+encodeURIComponent(id),{headers:{Authorization:"OAuth "+process.env.YANDEX_OAUTH_TOKEN}},Math.min(2500,deadline-Date.now()));
+      if(result.sound?.error) return false;
+      if(result.sound?.isProcessed === true) return true;
+    } catch (error) {
+      // Preserve the API's capacity if it asks us to slow down.
+      if(error?.message === "HTTP_429" || /^HTTP_5/.test(error?.message || "")) delay=1500;
+      else if(error?.message === "HTTP_401" || error?.message === "HTTP_403") return false;
+    }
+    const remaining = deadline-Date.now();
+    if(remaining > 200) await new Promise(resolve=>setTimeout(resolve,Math.min(delay,remaining)));
+  }
+  return false;
+}
 async function processReply(question, pending, needsAck) {
   let scenario, stage = "scenario";
   const start = Date.now();
   try {
-    scenario = await scenarioId();
+    const timing = {};
+    // These are independent network calls. Both must finish before producing the audio.
+    const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question)]);
+    if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
+    scenario = scenarioResult.value;
     stage = "gemini";
-    let search = "";
-    if (isSearchIntent(question) && process.env.SERPER_API_KEY) {
-      search = await searchWeb(question, 800).catch(()=> "");
-    }
-    let answer;
-    try { answer = await askGemini(question,[],search,3500); }
-    catch (error) {
-      if (!["GEMINI_REQUEST_FAILED","TIME_BUDGET_EXHAUSTED"].includes(error?.message) && error?.name !== "AbortError") throw error;
-      answer = await askGemini(question,[],search,3500);
-    }
-    answer = fitAliceText(answer);
+    if(answerResult.status !== "fulfilled") throw answerResult.reason;
+    const answer = fitAliceText(answerResult.value);
+    timing.answerAndScenarioMs=Date.now()-start;
     stage = "fish";
+    let step=Date.now();
     const audio = await generateFishAudio(answer,25000);
+    timing.fishMs=Date.now()-step;
     stage = "upload";
+    step=Date.now();
     const sound = await uploadYandexSound(SKILL,audio,12000,pending.name);
+    timing.uploadMs=Date.now()-step;
     stage = "processing";
-    if(sound.isProcessed !== true && !(await pollYandexProcessing(SKILL,sound.id,12000)).processed) throw new Error("NOT_READY");
+    step=Date.now();
+    if(sound.isProcessed !== true && !(await waitForLiveSound(sound.id))) throw new Error("NOT_READY");
+    timing.processingMs=Date.now()-step;
     // Prepare the short phrase only until the paired user's state records its resource.
     if(needsAck) await ensureAck();
     stage = "launch";
     if(!validPending(pending)) throw new Error("EXPIRED");
+    step=Date.now();
     await launch(scenario);
+    timing.launchMs=Date.now()-step;
+    console.log("Jarvis live timing",JSON.stringify(timing));
     console.log("Jarvis live: generated and triggered", sound.id, Date.now()-start);
   } catch (error) {
     console.warn("Jarvis live failed", stage, error?.name || "error");
