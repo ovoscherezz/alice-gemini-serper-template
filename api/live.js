@@ -306,6 +306,8 @@ function homeIntent(question) {
   // Help is intentionally checked before all action patterns; a question never changes a device.
   if(/^(?:как|какую команду|что сказать|напомни|подскажи)[а-я\s-]*?(?:елк[а-я]*|новогодн[а-я]* настроение)[а-я\s-]*$/.test(q))return {type:"help_tree"};
   if(/^(?:новая тема|начнем заново|начнем новую тему|сбрось контекст|забудь контекст|не запоминай это)$/.test(q))return {type:"clear_context"};
+  if(/^(?:доложи |расскажи |проверь )?(?:обстановка дома|обстановку дома|сводка по дому|сводку по дому|что дома|как обстановка дома|состояние дома|отчет по дому)$/.test(q))return {type:"home_report"};
+  if(/^(?:какая |скажи |какая сейчас )?температура (?:дома|в доме|в квартире|в спальне|спальни|в гостиной|гостиной|на кухне|кухни|на даче|дачи)$/.test(q))return {type:"home_temperature",room:q.split("температура ")[1]};
   if(/^(?:помощь|что ты умеешь|какие команды ты знаешь|какие команды|список команд|покажи команды|напомни команды)$/.test(q))return {type:"help_general"};
   if(/^(?:запусти|включи|активируй|создай|добавь) новогоднее настроение$|^новогоднее настроение(?: включаем| старт)?$|^праздник начинается$|^да будет праздник$/.test(q))return {type:"festive",on:true};
   if(/^(?:выключи|заверши|останови|отключи|погаси) новогоднее настроение$|^новогоднее настроение(?: выключаем| выключи| отдыхает| стоп)$|^праздник (?:окончен|закончен|закончился)$/.test(q))return {type:"festive",on:false};
@@ -383,7 +385,42 @@ async function verifyDeviceState(id,action,started,headers) {
   }
   return {matching,fresh,known};
 }
+
+function reportedDevicePower(device){
+  const c=(Array.isArray(device?.capabilities)?device.capabilities:[]).find(c=>c.type===HOME_ON_OFF&&c.state?.instance==="on"&&typeof c.state?.value==="boolean");
+  return c?.state?.value;
+}
+function homeReport(info,intent){
+  const devices=Array.isArray(info.devices)?info.devices:[];
+  const rooms=new Map((Array.isArray(info.rooms)?info.rooms:[]).map(r=>[r.id,cleanName(r.name)]));
+  const houses=new Map((Array.isArray(info.households)?info.households:[]).map(h=>[h.id,cleanName(h.name)]));
+  const entries=[];
+  for(const d of devices){
+    // Use only measured properties; a thermostat set point is not a room measurement.
+    const temp=(Array.isArray(d.properties)?d.properties:[]).find(p=>p.type==="devices.properties.float"&&p.state?.instance==="temperature"&&Number.isFinite(p.state.value));
+    if(!temp)continue;
+    const room=rooms.get(d.room)||"",house=houses.get(d.household_id)||"";
+    const name=cleanName(d.name),match=canonicalHome(name+" "+room+" "+house);
+    const wanted=canonicalHome(intent.room||"").replace(/^(?:в|на) /,"");
+    if(intent.type==="home_temperature" && wanted && !["дом","дома","доме","квартире","квартира"].includes(wanted) && !match.includes(wanted))continue;
+    const location=[house,room].filter(Boolean).join(", ");
+    const label=name+(location?" ("+location+")":"");
+    entries.push(label+": "+tempSpeech(temp.state.value));
+  }
+  let output=entries.length?"Температура по последним данным: "+entries.slice(0,8).join("; ")+".":"Датчики пока не передали подходящих данных о температуре.";
+  if(intent.type==="home_temperature")return "Сэр, "+output.charAt(0).toLowerCase()+output.slice(1);
+  const lights=devices.filter(isLight),states=lights.map(reportedDevicePower),on=states.filter(x=>x===true).length,known=states.filter(x=>typeof x==="boolean").length;
+  output+=" Включено светильников: "+on+". Состояние известно для "+known+" из "+lights.length+"."
+  const appliances=devices.filter(d=>typeof d.type==="string"&&/^(?:devices\.types\.(?:thermostat\.ac|media_device\.tv|vacuum_cleaner))(?:\.|$)/.test(d.type)).slice(0,6);
+  for(const d of appliances){
+    const value=reportedDevicePower(d);if(typeof value!=="boolean")continue;
+    output+=" Устройство "+cleanName(d.name)+(value?" включено.":" выключено.");
+  }
+  return "Сэр, докладываю обстановку дома. "+output+" Это последние данные устройств, а не физическая проверка помещения.";
+}
+
 async function answerHome(intent,info) {
+  if(intent.type==="home_report"||intent.type==="home_temperature")return homeReport(info,intent);
   if(intent.type==="clear_context")return "Принято, сэр. Начинаем с чистого листа. Предыдущий контекст больше не использую.";
   if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
   if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы, сообщаю погоду в Балашихе и Москве и даю советы по одежде. Для умного дома скажите: список устройств, состояние освещения или протокол света, активация, название светильника. Для ёлки: запусти новогоднее настроение. Чтобы её выключить: праздник окончен. Если забудете, спросите: как включить ёлку?";
@@ -523,6 +560,7 @@ function weatherIntent(question,entities) {
   if(/послезавтра|на\s+недел[а-яё]*|на\s+месяц|через\s+(?:два|три|четыре|пять|шесть|семь|\d+)\s+(?:дн|сут)/i.test(question)) return {error:"Сэр, наш тариф Яндекс Погоды предоставляет прогноз только на сегодня и завтра."};
   const wantsTomorrow=/завтра(?![а-яё])/i.test(question);
   const wantsToday=!wantsTomorrow || /сегодня(?![а-яё])/i.test(question);
+  if(!order.length && /погодн[а-яё]*\s+сводк[а-яё]*/i.test(question))order.push("balashikha","moscow");
   if(!order.length) {
     const home=process.env.JARVIS_HOME_CITY;
     if(!Object.hasOwn(WEATHER_CITIES,home || "")) return {error:"Сэр, уточните город: Балашиха или Москва."};
