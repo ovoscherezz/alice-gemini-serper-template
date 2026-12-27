@@ -25,6 +25,7 @@ const BANK_LINES = [
 const bankName = i => "jarvis-wait-bank-v"+(i===0?1:BANK_VERSION)+"-"+String(i+1).padStart(2,"0")+".mp3";
 const WELCOME_VERSION=1;
 const RETURN_AFTER_MS=60*60*1000;
+const VOLUME_TEST_NAME="jarvis-wait-volume-test-v1.wav";
 const WELCOME_LINES=[
   "С возвращением, сэр. Рад снова быть полезным. Системы в штатном режиме, приступаю к вашему запросу.",
   "Рад вас слышать, сэр. В ваше отсутствие мой процессор отдыхал. Теперь у него снова есть смысл жизни.",
@@ -109,6 +110,80 @@ function storedItems(bank,version,length) {
 }
 const storedBank=bank=>storedItems(bank,BANK_VERSION,BANK_LINES.length);
 const storedWelcome=bank=>storedItems(bank,WELCOME_VERSION,WELCOME_LINES.length);
+
+function normalizeWaitingWav(input) {
+  // Fish Audio WAV is little-endian PCM16 mono. Preserve the format and prevent clipping.
+  const source=input instanceof ArrayBuffer?new Uint8Array(input):new Uint8Array(input.buffer,input.byteOffset,input.byteLength);
+  const bytes=new Uint8Array(source);
+  const v=new DataView(bytes.buffer);
+  const tag=i=>String.fromCharCode(...bytes.slice(i,i+4));
+  if(bytes.length<44||tag(0)!=="RIFF"||tag(8)!=="WAVE")throw Error("INVALID_WAV");
+  let fmt=null,dataOffset=-1,dataSize=0;
+  for(let p=12;p+8<=bytes.length;){
+    const type=tag(p),size=v.getUint32(p+4,true),begin=p+8;
+    if(type==="fmt " && size>=16&&begin+16<=bytes.length){
+      fmt={encoding:v.getUint16(begin,true),channels:v.getUint16(begin+2,true),rate:v.getUint32(begin+4,true),bits:v.getUint16(begin+14,true)};
+    }
+    if(type==="data"){
+      dataOffset=begin;dataSize=Math.min(size,bytes.length-begin);
+      // Some streamed WAVs use a placeholder length.
+      if(size===0 || size===0xffffffff)dataSize=bytes.length-begin;
+      dataSize&=~1;
+      v.setUint32(p+4,dataSize,true);
+      break;
+    }
+    const next=begin+size+(size&1);
+    if(next<=p||next>bytes.length)break;
+    p=next;
+  }
+  if(!fmt||fmt.encoding!==1||fmt.channels!==1||fmt.bits!==16||fmt.rate<8000||fmt.rate>48000||dataOffset<0||dataSize<fmt.rate*0.1*2)throw Error("UNSUPPORTED_WAV");
+  const frames=dataSize/2,block=Math.max(1,Math.round(fmt.rate*0.025));
+  let energy=0,active=0,peak=0;
+  for(let p=0;p<frames;p+=block){
+    const end=Math.min(frames,p+block);let sum=0;
+    for(let i=p;i<end;i++){const x=v.getInt16(dataOffset+i*2,true)/32768;sum+=x*x;peak=Math.max(peak,Math.abs(x));}
+    if(Math.sqrt(sum/(end-p))>0.015){energy+=sum;active+=end-p;}
+  }
+  if(!active||peak<0.015)throw Error("SILENT_WAV");
+  const rms=Math.sqrt(energy/active),target=10**(-15/20);
+  // Up to 6 dB of gain, with a soft limiter only on the highest peaks.
+  const gain=Math.max(1,Math.min(10**(6/20),target/rms));
+  let newEnergy=0,limited=0;
+  for(let p=0;p<frames;p+=block){
+    const end=Math.min(frames,p+block);let before=0,after=0;
+    for(let i=p;i<end;i++){
+      const offset=dataOffset+i*2,raw=v.getInt16(offset,true)/32768;
+      before+=raw*raw;
+      let y=raw*gain,abs=Math.abs(y);
+      if(abs>0.88){y=Math.sign(y)*(0.88+0.08*(1-Math.exp(-(abs-0.88)/0.08)));limited++;}
+      const sample=Math.max(-32767,Math.min(32767,Math.round(y*32767)));
+      v.setInt16(offset,sample,true);after+=(sample/32768)**2;
+    }
+    if(Math.sqrt(before/(end-p))>0.015)newEnergy+=after;
+  }
+  v.setUint32(4,bytes.length-8,true);
+  const db=x=>Math.round(20*Math.log10(x)*10)/10;
+  console.log("Jarvis volume test: normalization",JSON.stringify({
+    beforeDb:db(rms),afterDb:db(Math.sqrt(newEnergy/active)),gainDb:db(gain),peakLimitedPct:Math.round(1000*limited/frames)/10
+  }));
+  return bytes.buffer;
+}
+async function prepareVolumeTest() {
+  try {
+    const sounds=await soundList(3000);
+    const old=sounds.find(s=>s.originalName===VOLUME_TEST_NAME&&!s.error&&validSoundId(s.id));
+    if(old){
+      const ready=old.isProcessed===true||(await pollYandexProcessing(SKILL,old.id,8000)).processed;
+      console.log("Jarvis volume test: ready",Boolean(ready));return;
+    }
+    const wav=await generateFishAudio(BANK_LINES[0],10000,{format:"wav"});
+    const normalized=normalizeWaitingWav(wav);
+    const sound=await uploadYandexSound(SKILL,normalized,8000,VOLUME_TEST_NAME);
+    const ready=sound.isProcessed===true||(await pollYandexProcessing(SKILL,sound.id,12000)).processed;
+    console.log("Jarvis volume test: ready",Boolean(ready));
+  }catch(error){console.warn("Jarvis volume test: preparation failed",/^[A-Z_]+$/.test(error?.message||"")?error.message:"REQUEST_FAILED");}
+}
+
 async function prepareBank() {
   const started=Date.now();
   const budget=110000;
@@ -654,6 +729,14 @@ export default async function handler(req,res) {
     console.log("Jarvis live: owner paired");
     return reply(res,"Колонка привязана. Теперь задайте свой вопрос Джарвису.",{jarvisBinding:{app,proof:proof(user,app)},jarvisPending:null});
   }
+  if(/^подготов[а-яё]*\s+тест\s+громкост[а-яё]*[.!?\s]*$/i.test(text)){
+    if(!paired||app!==state.jarvisBinding.app)return reply(res,"Эта настройка доступна только на привязанной колонке.");
+    if(validPending(state.jarvisPending))return reply(res,"Сначала дождитесь текущего ответа, сэр.");
+    if(Number.isFinite(state.jarvisVolumeTestAt)&&Date.now()-state.jarvisVolumeTestAt<30000&&!state.jarvisVolumeTestDone)return reply(res,"Тестовая запись ещё готовится.");
+    waitUntil(new Promise(r=>setTimeout(r,500)).then(()=>prepareVolumeTest()));
+    console.log("Jarvis volume test: preparation started");
+    return reply(res,"Подготавливаю одну тестовую запись для проверки громкости.",{jarvisVolumeTestAt:Date.now(),jarvisVolumeTestDone:false});
+  }
   if (/^подготов[а-яё]*\s+вариант[а-яё]*\s+ожидани[а-яё]*[.!?\s]*$/i.test(text)) {
     if(!paired || app !== state.jarvisBinding.app) return reply(res,"Эта настройка доступна только на привязанной колонке.");
     if(Number.isFinite(state.jarvisBankSetupAt) && Date.now()-state.jarvisBankSetupAt<120000) return reply(res,"Подготовка уже запущена.");
@@ -684,29 +767,34 @@ export default async function handler(req,res) {
   let welcome=storedWelcome(state.jarvisWelcomeBank);
   const lastQuestion=state.jarvisLastQuestionAt;
   const returning=!Number.isFinite(lastQuestion) || (at-lastQuestion>=RETURN_AFTER_MS);
-  if((bank.length<BANK_LINES.length || (returning && welcome.length<WELCOME_LINES.length)) && Number.isFinite(state.jarvisBankSetupAt)) {
+  const volumeRequested=Number.isFinite(state.jarvisVolumeTestAt)&&at-state.jarvisVolumeTestAt<30*60*1000&&!state.jarvisVolumeTestDone;
+  let volumeTest=null;
+  if(volumeRequested||((bank.length<BANK_LINES.length || (returning && welcome.length<WELCOME_LINES.length)) && Number.isFinite(state.jarvisBankSetupAt))) {
     try {
       const sounds=await soundList(1400);
       const current=readyBank(sounds), currentWelcome=readyWelcome(sounds);
       if(current.length) bank=current;
       if(currentWelcome.length) welcome=currentWelcome;
+      if(volumeRequested) volumeTest=sounds.find(s=>s.originalName===VOLUME_TEST_NAME&&s.isProcessed===true&&!s.error&&validSoundId(s.id))||null;
     } catch { /* use last known bank */ }
   }
   const last=state.jarvisAckBank?.version===BANK_VERSION && Number.isInteger(state.jarvisAckCursor) ? state.jarvisAckCursor : -1;
   const lastWelcome=state.jarvisWelcomeBank?.version===WELCOME_VERSION && Number.isInteger(state.jarvisWelcomeCursor) ? state.jarvisWelcomeCursor : -1;
-  const selectedWelcome=returning ? (welcome.find(x=>x.i>lastWelcome) || welcome[0]) : null;
-  const selected=selectedWelcome ? null : (bank.find(x=>x.i>last) || bank[0]);
-  const ack=selectedWelcome?.id || selected?.id || fallbackAck;
+  const selectedWelcome=returning&&!volumeTest ? (welcome.find(x=>x.i>lastWelcome) || welcome[0]) : null;
+  const selected=selectedWelcome||volumeTest ? null : (bank.find(x=>x.i>last) || bank[0]);
+  const ack=volumeTest?.id || selectedWelcome?.id || selected?.id || fallbackAck;
   const update={jarvisPending:pending,jarvisLastQuestionAt:at};
   if(bank.length) update.jarvisAckBank={version:BANK_VERSION,items:bank};
   if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
+  if(volumeTest)update.jarvisVolumeTestDone=true;
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
   waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home)));
   console.log("Jarvis live: job accepted");
-  if(selectedWelcome) console.log("Jarvis welcome: selected",selectedWelcome.i+1);
+  if(volumeTest)console.log("Jarvis volume test: selected");
+  else if(selectedWelcome) console.log("Jarvis welcome: selected",selectedWelcome.i+1);
   else if(selected) console.log("Jarvis bank: selected",selected.i+1);
   else if(ack) console.log("Jarvis ack: custom voice selected",ack);
-  const waitingText=selectedWelcome ? WELCOME_LINES[selectedWelcome.i] : selected ? BANK_LINES[selected.i] : ACK_TEXT;
+  const waitingText=volumeTest?BANK_LINES[0]:selectedWelcome ? WELCOME_LINES[selectedWelcome.i] : selected ? BANK_LINES[selected.i] : ACK_TEXT;
   return reply(res,waitingText,update,ack ? soundTts(ack) : undefined);
 }
