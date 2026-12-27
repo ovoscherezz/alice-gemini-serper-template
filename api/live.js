@@ -301,6 +301,112 @@ const HOME_ON_OFF="devices.capabilities.on_off";
 const HOME_RANGE="devices.capabilities.range";
 const isLight=d=>typeof d?.type==="string" && /^devices\.types\.light(?:\.|$)/.test(d.type);
 const cleanName=(x,max=70)=>typeof x==="string"?x.replace(/[\r\n\t<>]/g," ").trim().slice(0,max):"";
+
+const LIGHT_MOOD="(?:(?:по)?уютнее|уютным|помягче|мягче|приглушенным|потише|потемнее|темнее|поярче|ярче|максимально ярким|ярким)";
+function naturalLightIntent(question){
+  const q=normalizeHome(question).replace(/^(?:пожалуйста |давай )/,"").replace(/ пожалуйста$/,"");
+  const mode=v=>/уют|мягк|мягче|приглуш|потише/.test(v)?"cozy":/темнее/.test(v)?"less":"more";
+  let m=q.match(/^(?:добавь|прибавь|увеличь|повысь) (?:яркости|яркость|света) (.+)$/);
+  if(m)return {type:"light_mood",mode:"more",target:m[1]};
+  m=q.match(/^(?:убавь|уменьши|снизь) (?:яркость|яркости|свет) (.+)$/);
+  if(m)return {type:"light_mood",mode:"less",target:m[1]};
+  m=q.match(/^(?:приглуши|смягчи) (?:свет|освещение) (.+)$/);
+  if(m)return {type:"light_mood",mode:"cozy",target:m[1]};
+  const patterns=[
+    new RegExp("^(?:сделай|сделаем|пусть будет) (?:свет|освещение) (.+?) ("+LIGHT_MOOD+")$"),
+    new RegExp("^(?:сделай|сделаем) ((?:в|на) .+?) (?:свет|освещение) ("+LIGHT_MOOD+")$"),
+    new RegExp("^(?:сделай|сделаем) (?:свет|освещение) ("+LIGHT_MOOD+") (.+)$"),
+    new RegExp("^(?:свет|освещение) (.+?) ("+LIGHT_MOOD+")$")
+  ];
+  for(let i=0;i<patterns.length;i++){m=q.match(patterns[i]);if(m)return {type:"light_mood",mode:mode(i===2?m[1]:m[2]),target:i===2?m[2]:m[1]};}
+  if(/^(?:сделай )?(?:свет|освещение) (?:поярче|ярче|потемнее|темнее|(?:по)?уютнее|помягче)$/.test(q))return {type:"light_mood",mode:"cozy",target:""};
+  return null;
+}
+function scopedLights(info,target){
+  const q=canonicalHome(target).replace(/^(?:в|на) /,"").replace(/^(?:свет|освещение) /,"").replace(/^в /,"").trim();
+  if(!q||/^(все|весь|всю|дом|дома|квартира|квартире)$/.test(q))return {error:"Сэр, назовите конкретную комнату или светильник."};
+  const rooms=Array.isArray(info.rooms)?info.rooms:[], devices=Array.isArray(info.devices)?info.devices:[], houses=new Map((info.households||[]).map(h=>[h.id,canonicalHome(h.name)]));
+  const matches=rooms.filter(room=>{
+    const r=canonicalHome(room.name),h=houses.get(room.household_id);
+    return q===r||Boolean(h&&[r+" в "+h,r+" на "+h,r+" "+h,h+" "+r].includes(q));
+  });
+  const eligible=d=>isLight(d)&&typeof d.id==="string"&&!/(?:^| )елка(?: |$)|гирлянд/.test(canonicalHome(d.name));
+  if(matches.length>1)return {error:"Сэр, комнат с таким названием несколько. Уточните дом или точное имя светильника."};
+  if(matches.length===1){
+    const room=matches[0];
+    const lights=devices.filter(d=>eligible(d)&&d.room===room.id&&(!room.household_id||d.household_id===room.household_id));
+    return lights.length?{lights,label:cleanName(room.name),roomId:room.id}:{error:"Сэр, в этой комнате не нашёл доступных светильников."};
+  }
+  const exact=exactLight(info,q);
+  if(exact.error)return exact;
+  const {kind,data}=exact.match;
+  const ids=kind==="device"?[data.id]:data.devices;
+  const lights=devices.filter(d=>eligible(d)&&ids.includes(d.id));
+  return lights.length?{lights,label:cleanName(data.name)}:{error:"Сэр, доступных светильников для этой команды нет."};
+}
+function getBrightnessCap(d){return (d?.capabilities||[]).find(c=>c.type===HOME_RANGE&&c.parameters?.instance==="brightness"&&c.parameters?.random_access!==false&&c.retrievable===true);}
+function clampBrightness(value,cap){
+  const range=cap?.parameters?.range||{},base=Number.isFinite(range.min)?range.min:1,max=Math.min(100,Number.isFinite(range.max)?range.max:100),step=Number.isFinite(range.precision)&&range.precision>0?range.precision:1;
+  const low=Math.max(0,Math.ceil((1-base)/step)),high=Math.floor((max-base)/step);
+  if(low>high||step>100||!Number.isFinite(value))return null;
+  return Number((base+Math.max(low,Math.min(high,Math.round((value-base)/step)))*step).toFixed(5));
+}
+function brightnessPlan(state,mode){
+  const power=reportedDevicePower(state),c=getBrightnessCap(state);
+  if(power!==true||!c||c.state?.instance!=="brightness"||!Number.isFinite(c.state.value))return null;
+  const cur=c.state.value;
+  const target=mode==="cozy"?Math.min(cur,35):mode==="less"?cur-20:cur+20;
+  const value=clampBrightness(target,c);
+  if(value===null)return null;
+  if((mode==="cozy"||mode==="less")&&value>=cur)return {same:true};
+  if(mode==="more"&&value<=cur)return {same:true};
+  return {action:{type:HOME_RANGE,state:{instance:"brightness",value}}};
+}
+async function liveLightStates(lights,headers){
+  const states=await Promise.all(lights.map(async d=>{
+    try{const x=await json(IOT+"/devices/"+encodeURIComponent(d.id),{headers},2500);return x.status==="ok"&&x.id===d.id&&x.state==="online"?x:null;}catch{return null;}
+  }));
+  return lights.map((d,i)=>({device:d,state:states[i]}));
+}
+async function executeLightBatch(items,headers){
+  if(!items.length||items.length>12)return {confirmed:0,cached:0,uncertain:items.length};
+  let result;const started=Date.now();
+  try{result=await json(IOT+"/devices/actions",{method:"POST",headers,body:JSON.stringify({devices:items})},6000);}catch{console.warn("Jarvis home: brightness batch request uncertain");}
+  const actions=items.flatMap(d=>d.actions.map(action=>({id:d.id,action})));
+  const confirmed=actions.filter(({id,action})=>(result?.devices?.find(d=>d.id===id)?.capabilities||[]).some(c=>c.type===action.type&&c.state?.instance===action.state.instance&&c.state?.action_result?.status==="DONE"));
+  const remaining=actions.filter(a=>!confirmed.includes(a));
+  const states=await Promise.all(remaining.map(({id,action})=>verifyDeviceState(id,action,started,headers)));
+  const fresh=states.filter(x=>x.matching&&x.fresh).length,cached=states.filter(x=>x.matching&&!x.fresh).length;
+  return {confirmed:confirmed.length+fresh,cached,uncertain:remaining.length-fresh-cached};
+}
+async function answerLightMood(intent,info){
+  const scoped=scopedLights(info,intent.target);if(scoped.error)return scoped.error;
+  const lights=scoped.lights.filter(getBrightnessCap);
+  if(!lights.length)return "Сэр, в выбранной зоне нет светильников с регулируемой яркостью.";
+  if(lights.length>12)return "Сэр, слишком много светильников. Выберите более узкую зону.";
+  const headers={Authorization:"Bearer "+process.env.YANDEX_IOT_TOKEN,"Content-Type":"application/json"};
+  const states=await liveLightStates(lights,headers);
+  let items=[],same=0,off=0,unknown=0;
+  for(const {device,state} of states){
+    if(!state){unknown++;continue;}
+    const power=reportedDevicePower(state);
+    if(power===false){off++;continue;}
+    const plan=brightnessPlan(state,intent.mode);
+    if(!plan){unknown++;continue;}
+    if(plan.same){same++;continue;}
+    items.push({id:device.id,actions:[plan.action]});
+  }
+  if(!items.length){
+    if(same)return "Сэр, включённые светильники уже имеют подходящую яркость. Выключенные не трогал."+(unknown?" Не все устройства передали состояние.":"");
+    return "Сэр, не нашёл включённых светильников с доступной текущей яркостью. Выключенный свет оставляю выключенным.";
+  }
+  const outcome=await executeLightBatch(items,headers);
+  console.log("Jarvis home: natural light",items.length,outcome.confirmed,outcome.cached,outcome.uncertain);
+  const suffix=(off?" Выключенные светильники не трогал.":"")+(unknown?" Часть устройств не передала состояние.":"");
+  if(outcome.uncertain||outcome.cached)return "Сэр, подтверждено изменений: "+outcome.confirmed+" из "+items.length+". "+(outcome.cached?"По последним данным уже в нужном состоянии: "+outcome.cached+". ":"")+(outcome.uncertain?"Остальные не подтвердили команду.":"")+suffix;
+  return (intent.mode==="cozy"?"Готово, сэр. Приглушил освещение. Теперь обстановка располагает к отдыху, а не к испытаниям реактора.":intent.mode==="less"?"Сэр, яркость уменьшена. Глазам тоже положен отдых.":"Сэр, яркость увеличена. Держу освещение под контролем.")+" Светильников изменено: "+items.length+"."+suffix;
+}
+
 function homeIntent(question) {
   const q=normalizeHome(question);
   // Help is intentionally checked before all action patterns; a question never changes a device.
@@ -328,6 +434,7 @@ function homeIntent(question) {
   // Legacy unique command remains usable if the native assistant intercepts a phrase.
   if(/^(?:активируй |запусти )?(?:новогодний|праздничный) протокол(?: старт| активация)?$/.test(q))return {type:"festive",on:true};
   if(/^(?:заверши|останови|деактивируй) (?:новогодний|праздничный) протокол$|^(?:новогодний|праздничный) протокол (?:стоп|деактивация)$/.test(q))return {type:"festive",on:false};
+  const natural=naturalLightIntent(question);if(natural)return natural;
   const protocol=q.match(/^протокол (?:света|освещения) (активация|деактивация) (.+)$/);
   if(protocol)return {type:"light_power",target:protocol[2],on:protocol[1]==="активация"};
   const match=q.match(/^(?:пожалуйста )?(включи|выключи|зажги|погаси) (.+)$/);
@@ -427,6 +534,7 @@ function homeReport(info,intent){
 
 async function answerHome(intent,info,mem) {
   if(intent.type==="memory_note")return answerNote(intent,mem);
+  if(intent.type==="light_mood")return answerLightMood(intent,info);
   if(intent.type==="style"){
     if(intent.mode==="short")return "Принято, сэр. Режим кратких ответов включён. Сэкономим ваше время и немного процессорных ресурсов.";
     if(intent.mode==="detailed")return "Подробный режим активирован, сэр. Объяснять буду обстоятельнее, но без трёхтомных энциклопедий.";
@@ -446,7 +554,7 @@ async function answerHome(intent,info,mem) {
   if(intent.type==="home_report"||intent.type==="home_temperature")return homeReport(info,intent);
   if(intent.type==="clear_context")return "Принято, сэр. Начинаем с чистого листа. Предыдущий контекст больше не использую.";
   if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
-  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы и понимаю некоторые уточнения. Погодная сводка — погода в Балашихе и Москве. Утренний брифинг — погода и свежие заголовки новостей. Можно отдельно попросить новости мира или технологии. Для умного дома: обстановка дома, список устройств или состояние освещения. Для ёлки: запусти новогоднее настроение, а выключить — праздник окончен. Скажите новая тема, чтобы начать разговор заново. Можно сказать расскажи подробнее или разберись глубже. Для памяти: повтори последний ответ, запомни что зарядка лежит на полке, что ты помнишь, забудь про зарядку. Команда самодиагностика проверит доступные системы.";
+  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы и понимаю некоторые уточнения. Погодная сводка — погода в Балашихе и Москве. Утренний брифинг — погода и свежие заголовки новостей. Можно отдельно попросить новости мира или технологии. Для умного дома: обстановка дома, состояние освещения, сделай свет в гостиной поуютнее или добавь яркости в спальне. Для ёлки: запусти новогоднее настроение, а выключить — праздник окончен. Скажите новая тема, чтобы начать разговор заново. Можно сказать расскажи подробнее или разберись глубже. Для памяти: повтори последний ответ, запомни что зарядка лежит на полке, что ты помнишь, забудь про зарядку. Команда самодиагностика проверит доступные системы.";
   if(intent.type==="inventory") return homeInventory(info);
   if(intent.type==="scenes"){
     const scenes=(Array.isArray(info.scenarios)?info.scenarios:[]).filter(s=>s.is_active===true && s.name!==SCENARIO && s.name!=="Тест Джарвиса").map(s=>cleanName(s.name)).filter(Boolean);
