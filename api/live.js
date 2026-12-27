@@ -71,12 +71,17 @@ async function json(url, options, timeout) {
   if(!response.ok) throw new Error("HTTP_" + response.status);
   return await response.json();
 }
-async function scenarioId() {
-  const data = await json(IOT+"/user/info",{headers:{Authorization:"Bearer "+process.env.YANDEX_IOT_TOKEN}},6000);
-  const hits = (data.scenarios || []).filter(s=>s.name === SCENARIO && s.is_active === true && typeof s.id === "string");
-  if(data.status !== "ok" || hits.length !== 1) throw new Error("SCENARIO_NOT_FOUND");
+async function userHomeInfo() {
+  const data=await json(IOT+"/user/info",{headers:{Authorization:"Bearer "+process.env.YANDEX_IOT_TOKEN}},6000);
+  if(data.status!=="ok")throw Error("HOME_INFO_FAILED");
+  return data;
+}
+function scenarioIdFrom(data) {
+  const hits=(data.scenarios || []).filter(s=>s.name===SCENARIO && s.is_active===true && typeof s.id==="string");
+  if(hits.length!==1)throw Error("SCENARIO_NOT_FOUND");
   return hits[0].id;
 }
+async function scenarioId() { return scenarioIdFrom(await userHomeInfo()); }
 async function launch(id) {
   const x = await json(IOT+"/scenarios/"+encodeURIComponent(id)+"/actions",{method:"POST",headers:{Authorization:"Bearer "+process.env.YANDEX_IOT_TOKEN}},6000);
   if(x.status !== "ok") throw new Error("SCENARIO_LAUNCH_FAILED");
@@ -158,6 +163,104 @@ async function ensureAck() {
     // Optional acknowledgement must never prevent the user's actual answer.
     console.warn("Jarvis ack: preparation failed; using standard acknowledgement");
   }
+}
+
+
+const normalizeHome=text=>String(text||"").toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9\s-]/gi," ").replace(/\s+/g," ").trim();
+const HOME_ON_OFF="devices.capabilities.on_off";
+const HOME_RANGE="devices.capabilities.range";
+const isLight=d=>typeof d?.type==="string" && /^devices\.types\.light(?:\.|$)/.test(d.type);
+const cleanName=(x,max=70)=>typeof x==="string"?x.replace(/[\r\n\t<>]/g," ").trim().slice(0,max):"";
+function homeIntent(question) {
+  const q=normalizeHome(question);
+  if(/^(?:покажи |назови |перечисли )?(?:список |все )?(?:(?:подключенные |умные )?устройства(?: умного дома| в доме| дома)?|список умного дома)$/.test(q) ||
+     /^(?:какие|какими)\s+(?:умные|умными)?\s*устройств[а-я]*\s+(?:у меня|ты|есть|подключен|доступн|можешь)[а-я\s-]*$/.test(q))return {type:"inventory"};
+  if(/^(?:список|назови|перечисли|какие есть)\s+(?:доступных\s+)?сценари[а-я]*$/.test(q))return {type:"scenes"};
+  if(/^(?:какой|где)\s+(?:сейчас\s+)?свет\s+(?:сейчас\s+)?включен$|^состояние освещения$|^проверь освещение$/.test(q))return {type:"light_status"};
+  const match=q.match(/^(?:пожалуйста )?(включи|выключи|зажги|погаси) (.+)$/);
+  if(match)return {type:"light_power",target:match[2].replace(/ пожалуйста$/,""),on:["включи","зажги"].includes(match[1])};
+  const brightness=q.match(/^(?:установи|поставь|сделай) яркость (.+?) (?:на )?(\d{1,3})(?: процент[а-я]*)?$/);
+  if(brightness)return {type:"light_brightness",target:brightness[1],value:Number(brightness[2])};
+  return null;
+}
+function lightCandidates(info) {
+  const devices=Array.isArray(info.devices)?info.devices:[];
+  const rooms=new Map((Array.isArray(info.rooms)?info.rooms:[]).map(r=>[r.id,cleanName(r.name)]));
+  const result=devices.filter(d=>isLight(d) && typeof d.id==="string" && cleanName(d.name)).map(d=>({kind:"device",data:d,room:rooms.get(d.room)||""}));
+  for(const g of (Array.isArray(info.groups)?info.groups:[])) {
+    if(isLight(g) && typeof g.id==="string" && cleanName(g.name) && Array.isArray(g.devices) && g.devices.length && g.devices.every(id=>devices.some(d=>d.id===id&&isLight(d)))) result.push({kind:"group",data:g,room:""});
+  }
+  return result;
+}
+function homeInventory(info) {
+  const devices=Array.isArray(info.devices)?info.devices:[];
+  const rooms=new Map((Array.isArray(info.rooms)?info.rooms:[]).map(r=>[r.id,cleanName(r.name)]));
+  const entries=devices.slice(0,14).map(d=>cleanName(d.name)+(rooms.get(d.room)?" — "+rooms.get(d.room):"")).filter(Boolean);
+  if(!entries.length)return "Сэр, в аккаунте пока нет доступных устройств умного дома.";
+  const n=lightCandidates(info).filter(x=>x.kind==="device" && (x.data.capabilities||[]).some(c=>c.type===HOME_ON_OFF)).length;
+  return "Сэр, в вашем умном доме найдено устройств: "+devices.length+". "+entries.join("; ")+(devices.length>14?"; и другие":"")+". Управление включением и выключением доступно для "+n+" светильников.";
+}
+function exactLight(info,target) {
+  const q=normalizeHome(target), candidates=lightCandidates(info);
+  if(!q||/^(все|весь|всю|в доме|в квартире)$/.test(q))return {error:"Сэр, назовите конкретный светильник или группу освещения."};
+  let matches=candidates.filter(({data,room})=>{
+    const names=[data.name,...(Array.isArray(data.aliases)?data.aliases:[])].map(normalizeHome).filter(Boolean);
+    const r=normalizeHome(room);
+    return names.includes(q) || (r && ["свет "+r,"свет в "+r].includes(q));
+  });
+  // If a group and an individual lamp share an exact name, require clarification.
+  if(!matches.length && ["свет","освещение","лампа"].includes(q)) {
+    matches=candidates.filter(c=>c.kind==="device");
+  }
+  if(matches.length!==1) {
+    const names=[...new Set(candidates.map(x=>cleanName(x.data.name)))].slice(0,7);
+    return {error:matches.length>1?"Сэр, нашлось несколько светильников. Назовите точное имя устройства или группы.":names.length?"Сэр, такой светильник не найден. Доступны: "+names.join(", ")+".":"Сэр, пока не найдено управляемых светильников."};
+  }
+  return {match:matches[0]};
+}
+async function answerHome(intent,info) {
+  if(intent.type==="inventory") return homeInventory(info);
+  if(intent.type==="scenes"){
+    const scenes=(Array.isArray(info.scenarios)?info.scenarios:[]).filter(s=>s.is_active===true && s.name!==SCENARIO && s.name!=="Тест Джарвиса").map(s=>cleanName(s.name)).filter(Boolean);
+    return scenes.length?"Сэр, доступны сценарии: "+scenes.slice(0,12).join(", ")+". Пока я только показываю список; запуск отдельных сценариев настроим по вашему выбору.":"Сэр, пользовательских активных сценариев пока нет.";
+  }
+  if(intent.type==="light_status") {
+    const entries=lightCandidates(info).filter(x=>x.kind==="device");
+    if(!entries.length)return "Сэр, управляемое освещение пока не обнаружено.";
+    const status=entries.slice(0,12).map(x=>{
+      const c=(Array.isArray(x.data.capabilities)?x.data.capabilities:[]).find(c=>c.type===HOME_ON_OFF&&c.state?.instance==="on");
+      return cleanName(x.data.name)+(x.room?" в комнате "+x.room:"")+": "+(c?.state?.value===true?"включено":c?.state?.value===false?"выключено":"состояние неизвестно");
+    });
+    return "Сэр, по последним данным умного дома: "+status.join("; ")+".";
+  }
+  const picked=exactLight(info,intent.target);
+  if(picked.error)return picked.error;
+  const {kind,data}=picked.match;
+  const caps=Array.isArray(data.capabilities)?data.capabilities:[];
+  let action;
+  if(intent.type==="light_power"){
+    if(!caps.some(c=>c.type===HOME_ON_OFF))return "Сэр, этот светильник не поддерживает управление питанием.";
+    action={type:HOME_ON_OFF,state:{instance:"on",value:intent.on}};
+  }else if(intent.type==="light_brightness"){
+    if(!Number.isInteger(intent.value)||intent.value<1||intent.value>100)return "Сэр, яркость должна быть от одного до ста процентов.";
+    const cap=caps.find(c=>c.type===HOME_RANGE&&c.parameters?.instance==="brightness");
+    if(!cap)return "Сэр, этот светильник не поддерживает настройку яркости.";
+    const min=cap.parameters?.range?.min,max=cap.parameters?.range?.max,precision=cap.parameters?.range?.precision;
+    if((Number.isFinite(min)&&intent.value<min)||(Number.isFinite(max)&&intent.value>max)||(Number.isFinite(precision)&&precision>0&&Number.isFinite(min)&&Math.abs((intent.value-min)/precision-Math.round((intent.value-min)/precision))>1e-6))return "Сэр, этот светильник не поддерживает такое значение яркости.";
+    action={type:HOME_RANGE,state:{instance:"brightness",value:intent.value}};
+  }else return "Сэр, эта команда управления пока не поддерживается.";
+  // The target must still be a known light in the current inventory, never an arbitrary ID.
+  const headers={Authorization:"Bearer "+process.env.YANDEX_IOT_TOKEN,"Content-Type":"application/json"};
+  let result;
+  try {
+    result=await json(kind==="group"?IOT+"/groups/"+encodeURIComponent(data.id)+"/actions":IOT+"/devices/actions",{method:"POST",headers,body:JSON.stringify(kind==="group"?{actions:[action]}:{devices:[{id:data.id,actions:[action]}]})},6000);
+  }catch{console.warn("Jarvis home: action request failed");return "Сэр, связь с устройством не подтверждена. Команду повторять автоматически не буду.";}
+  const targets=kind==="group"?data.devices:[data.id];
+  const successful=targets.filter(id=>(result.devices?.find(d=>d.id===id)?.capabilities || []).some(c=>c.type===action.type&&c.state?.instance===action.state.instance&&c.state?.action_result?.status==="DONE"));
+  const ok=result.status==="ok"&&targets.length>0&&successful.length===targets.length;
+  console.log("Jarvis home: light action",ok?"DONE":"NOT_CONFIRMED",typeof result.request_id==="string"?result.request_id.slice(0,80):"");
+  if(!ok)return successful.length?"Сэр, команда выполнена только для части светильников. Проверьте остальные.":"Сэр, умный дом не подтвердил выполнение команды. Проверьте устройство.";
+  return intent.type==="light_power"?"Выполнено, сэр. "+cleanName(data.name)+(intent.on?" включено.":" выключено."):"Готово, сэр. Яркость устройства "+cleanName(data.name)+" установлена на "+intent.value+" процентов.";
 }
 
 const WEATHER_CITIES={
@@ -357,18 +460,26 @@ async function removeTemporaryWeatherSound(name,id) {
     if(result.result==="ok") console.log("Jarvis weather: temporary voice removed");
   } catch { console.warn("Jarvis weather: temporary voice cleanup failed"); }
 }
-async function processReply(question, pending, needsAck, weather) {
+async function processReply(question, pending, needsAck, weather, home) {
   let scenario, stage = "scenario", weatherSound;
   const start = Date.now();
   try {
     const timing = {};
-    // These are independent network calls. Both must finish before producing the audio.
-    const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather)]);
-    if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
-    scenario = scenarioResult.value;
-    stage = "gemini";
-    if(answerResult.status !== "fulfilled") throw answerResult.reason;
-    const answer = fitAliceText(answerResult.value);
+    let answer;
+    if(home) {
+      // Read the inventory once; verify that the playback scenario exists before issuing a light command.
+      const info=await userHomeInfo();
+      scenario=scenarioIdFrom(info);
+      stage="home";
+      answer=fitAliceText(await answerHome(home,info));
+    } else {
+      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather)]);
+      if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
+      scenario=scenarioResult.value;
+      stage="gemini";
+      if(answerResult.status !== "fulfilled") throw answerResult.reason;
+      answer=fitAliceText(answerResult.value);
+    }
     timing.answerAndScenarioMs=Date.now()-start;
     stage = "fish";
     let step=Date.now();
@@ -474,6 +585,7 @@ export default async function handler(req,res) {
   const at = Date.now();
   const question = text.slice(0,1000);
   const weather=weatherIntent(question,b.request?.nlu?.entities);
+  const home=weather?null:homeIntent(question);
   const pending = {name:(weather?"jarvis-weather-":"jarvis-live-")+at+"-"+randomUUID().replace(/-/g,"")+".mp3",at};
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
   const fallbackAck=validSoundId(state.jarvisAck) ? state.jarvisAck : null;
@@ -499,7 +611,7 @@ export default async function handler(req,res) {
   if(welcome.length) update.jarvisWelcomeBank={version:WELCOME_VERSION,items:welcome};
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
-  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather)));
+  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home)));
   console.log("Jarvis live: job accepted");
   if(selectedWelcome) console.log("Jarvis welcome: selected",selectedWelcome.i+1);
   else if(selected) console.log("Jarvis bank: selected",selected.i+1);
