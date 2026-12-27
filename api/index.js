@@ -1354,5 +1354,6 @@ export {
   generateFishAudio,
   uploadYandexSound,
   pollYandexProcessing,
-  latestTestAudio
+  latestTestAudio,
+  searchWeb
 };
