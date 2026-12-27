@@ -167,6 +167,24 @@ async function ensureAck() {
 
 
 const normalizeHome=text=>String(text||"").toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9\s-]/gi," ").replace(/\s+/g," ").trim();
+// Normalize a small set of common Russian light/room declensions, never fuzzy-match arbitrary names.
+const HOME_WORD_FORMS={
+  "люстру":"люстра","люстры":"люстра","люстре":"люстра",
+  "подсветку":"подсветка","подсветки":"подсветка","подсветке":"подсветка",
+  "лампу":"лампа","лампы":"лампа","лампе":"лампа",
+  "ленту":"лента","ленты":"лента","ленте":"лента",
+  "елку":"елка","елки":"елка","елке":"елка",
+  "гирлянду":"гирлянда","гирлянды":"гирлянда","гирлянде":"гирлянда",
+  "спальне":"спальня","спальни":"спальня","спальню":"спальня",
+  "гостиной":"гостиная","гостиную":"гостиная",
+  "кухне":"кухня","кухни":"кухня","кухню":"кухня",
+  "коридоре":"коридор","коридора":"коридор",
+  "ванной":"ванная","ванную":"ванная",
+  "прихожей":"прихожая","прихожую":"прихожая",
+  "даче":"дача","дачи":"дача","дачу":"дача",
+  "телевизора":"телевизор","телевизоре":"телевизор"
+};
+const canonicalHome=text=>normalizeHome(text).split(" ").map(w=>HOME_WORD_FORMS[w]||w).join(" ");
 const HOME_ON_OFF="devices.capabilities.on_off";
 const HOME_RANGE="devices.capabilities.range";
 const isLight=d=>typeof d?.type==="string" && /^devices\.types\.light(?:\.|$)/.test(d.type);
@@ -201,12 +219,14 @@ function homeInventory(info) {
   return "Сэр, в вашем умном доме найдено устройств: "+devices.length+". "+entries.join("; ")+(devices.length>14?"; и другие":"")+". Управление включением и выключением доступно для "+n+" светильников.";
 }
 function exactLight(info,target) {
-  const q=normalizeHome(target), candidates=lightCandidates(info);
+  const q=canonicalHome(target).replace(/^(?:устройство|светильник) /,""), candidates=lightCandidates(info);
   if(!q||/^(все|весь|всю|в доме|в квартире)$/.test(q))return {error:"Сэр, назовите конкретный светильник или группу освещения."};
   let matches=candidates.filter(({data,room})=>{
-    const names=[data.name,...(Array.isArray(data.aliases)?data.aliases:[])].map(normalizeHome).filter(Boolean);
-    const r=normalizeHome(room);
-    return names.includes(q) || (r && ["свет "+r,"свет в "+r].includes(q));
+    const names=[data.name,...(Array.isArray(data.aliases)?data.aliases:[])].map(canonicalHome).filter(Boolean);
+    const r=canonicalHome(room);
+    if(names.includes(q))return true;
+    if(r && ["свет "+r,"свет в "+r].includes(q))return true;
+    return Boolean(r && names.some(n=>[n+" "+r,n+" в "+r].includes(q) || (n.endsWith(" "+r) && n.replace(" "+r," в "+r)===q)));
   });
   // If a group and an individual lamp share an exact name, require clarification.
   if(!matches.length && ["свет","освещение","лампа"].includes(q)) {
