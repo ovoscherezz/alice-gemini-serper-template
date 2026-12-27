@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual, randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
 import { waitUntil } from "@vercel/functions";
 import legacy, { aliceResponse, fitAliceText, askGemini, generateFishAudio, uploadYandexSound, pollYandexProcessing, isSearchIntent, searchWeb } from "./index.js";
 
@@ -532,7 +532,7 @@ function followWeatherIntent(question,state,at){
 }
 function isFollowupQuestion(question){
   const q=normalizeHome(question);
-  return /^(?:а |и )?(?:почему(?: так)?|как так|объясни подробнее|расскажи подробнее|продолжай|расскажи об этом|что это значит|как это работает|приведи пример|можешь подробнее|а если)(?:$| )/.test(q) || /^(?:а как|а что|а сколько|а если|а где|а когда|а почему|а он|а она|а это)(?:$| )/.test(q);
+  return /^(?:а |и )?(?:почему(?: так)?|как так|объясни подробнее|расскажи подробнее|продолжай|расскажи об этом|что это значит|как это работает|приведи пример|можешь подробнее|подробнее)(?: пожалуйста)?$/.test(q) || /^(?:а как|а что|а сколько|а если|а где|а когда|а почему|а он|а она|а это)(?:$| )/.test(q);
 }
 function safeTopic(question,entities){
   if(typeof question!=="string"||question.length>500||/https?:|@|\d{6,}/.test(question))return "";
@@ -540,6 +540,81 @@ function safeTopic(question,entities){
   if(Array.isArray(entities)&&entities.some(e=>e?.type==="YANDEX.FIO"||(e?.type==="YANDEX.GEO"&&(e.value?.street||e.value?.house_number))))return "";
   return question.trim().slice(0,140);
 }
+
+// Optional full short-term memory. Disabled until the owner explicitly enables a dedicated store.
+function memoryConfig(){
+  if(process.env.JARVIS_MEMORY_ENABLED!=="true")return null;
+  try{
+    const url=new URL(process.env.UPSTASH_REDIS_REST_URL||"");
+    const token=process.env.UPSTASH_REDIS_REST_TOKEN;
+    if(url.protocol!=="https:"||!url.hostname.endsWith(".upstash.io")||url.username||url.password||url.search||url.hash||!token)return null;
+    return {url:url.origin,token};
+  }catch{return null;}
+}
+function memoryAccountKey(user,app){
+  return createHmac("sha256",process.env.JARVIS_LIVE_WEBHOOK_KEY).update(JSON.stringify(["memory-v1",user,app])).digest("hex");
+}
+function memoryCryptoKey(){
+  return createHmac("sha256",process.env.JARVIS_LIVE_WEBHOOK_KEY).update("jarvis-memory-aes-256-gcm-v1").digest();
+}
+function sealMemory(value,scope){
+  const iv=randomBytes(12),cipher=createCipheriv("aes-256-gcm",memoryCryptoKey(),iv);
+  cipher.setAAD(Buffer.from(scope,"utf8"));
+  const body=Buffer.concat([cipher.update(JSON.stringify(value),"utf8"),cipher.final()]);
+  return Buffer.concat([iv,cipher.getAuthTag(),body]).toString("base64url");
+}
+function openMemory(encoded,scope){
+  try{
+    if(typeof encoded!=="string"||encoded.length>3000)return null;
+    const raw=Buffer.from(encoded,"base64url");if(raw.length<29)return null;
+    const decipher=createDecipheriv("aes-256-gcm",memoryCryptoKey(),raw.subarray(0,12));
+    decipher.setAAD(Buffer.from(scope,"utf8"));decipher.setAuthTag(raw.subarray(12,28));
+    const value=JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)),decipher.final()]).toString("utf8"));
+    return value;
+  }catch{return null;}
+}
+async function memoryRest(command){
+  const config=memoryConfig();if(!config)return null;
+  try{
+    const data=await json(config.url,{method:"POST",headers:{Authorization:"Bearer "+config.token,"Content-Type":"application/json"},body:JSON.stringify(command)},650);
+    if(data.error)throw Error("MEMORY_BACKEND_ERROR");
+    return data.result??null;
+  }catch{console.warn("Jarvis memory: store temporarily unavailable");return null;}
+}
+const latestMemoryKey=account=>"jarvis:latest:v1:"+account;
+const jobMemoryKey=(account,pending)=>"jarvis:job:v1:"+account+":"+pending.name;
+async function readFullMemory(mem,at){
+  if(!mem?.key||!mem.followup)return null;
+  const item=openMemory(await memoryRest(["GET",latestMemoryKey(mem.key)]),mem.key);
+  if(!item||!contextFresh(item,at)||typeof item.q!=="string"||typeof item.a!=="string"||item.at<(mem.barrier||0)||item.at<=(mem.clearedAt||0))return null;
+  return [{role:"user",text:item.q.slice(0,250)},{role:"model",text:item.a.slice(0,450)}];
+}
+async function saveMemoryJob(mem,pending,question,answer){
+  // No home commands, weather, headlines, or potentially sensitive personal details.
+  if(!mem?.key||mem.skip||!safeTopic(question,[])||!safeTopic(answer,[]))return;
+  try{
+    const sealed=sealMemory({q:question.slice(0,250),a:answer.slice(0,450),at:pending.at},mem.key);
+    await memoryRest(["SET",jobMemoryKey(mem.key,pending),sealed,"EX",180]);
+  }catch{console.warn("Jarvis memory: could not store completed turn");}
+}
+async function promoteMemoryJob(account,pending,clearedAt){
+  if(!account||!memoryConfig()||pending.at<=(clearedAt||0))return;
+  const jobKey=jobMemoryKey(account,pending);
+  const sealed=await memoryRest(["GET",jobKey]);
+  const item=openMemory(sealed,account);
+  if(!item||!contextFresh(item,Date.now())||item.at!==pending.at)return;
+  // Ten-minute expiration is measured from the original question, not extended by callbacks.
+  const ttl=Math.floor((item.at+CONTEXT_TTL_MS-Date.now())/1000);
+  if(ttl<=0)return;
+  const previous=openMemory(await memoryRest(["GET",latestMemoryKey(account)]),account);
+  if(previous&&previous.at>item.at)return;
+  const success=await memoryRest(["SET",latestMemoryKey(account),sealed,"EX",ttl]);
+  if(success==="OK"){await memoryRest(["DEL",jobKey]);console.log("Jarvis memory: short turn saved");}
+}
+async function clearFullMemory(account){
+  if(account&&memoryConfig())await memoryRest(["DEL",latestMemoryKey(account)]);
+}
+
 function genericTopicContext(question,state,at){
   if(!contextFresh(state.jarvisTopic,at)||!isFollowupQuestion(question)||typeof state.jarvisTopic.q!=="string")return "";
   return state.jarvisTopic.q.slice(0,140);
@@ -784,18 +859,19 @@ async function answerNews(intent) {
   }
 }
 
-async function answerQuestion(question,weather,topicHint,news) {
+async function answerQuestion(question,weather,topicHint,news,mem) {
   if(news)return answerNews(news);
   if(weather) return answerWeather(weather);
-  const input=topicHint?"Предыдущая тема разговора: "+topicHint+". Новый вопрос пользователя: "+question+". Ответь на уточнение, если оно относится к прошлой теме; если нет, не навязывай контекст. Не утверждай, что помнишь предыдущий ответ дословно.":question;
+  const history=await readFullMemory(mem,Date.now());
+  const input=!history&&topicHint?"Предыдущая тема разговора: "+topicHint+". Новый вопрос пользователя: "+question+". Ответь на уточнение, если оно относится к прошлой теме; если нет, не навязывай контекст. Не утверждай, что помнишь предыдущий ответ дословно.":question;
   let search = "";
   if (isSearchIntent(question) && process.env.SERPER_API_KEY) {
     search = await searchWeb(question,800).catch(()=> "");
   }
-  try { return await askGemini(input,[],search,3500); }
+  try { return await askGemini(input,history||[],search,3500); }
   catch (error) {
     if (!["GEMINI_REQUEST_FAILED","TIME_BUDGET_EXHAUSTED"].includes(error?.message) && error?.name !== "AbortError") throw error;
-    return askGemini(input,[],search,3500);
+    return askGemini(input,history||[],search,3500);
   }
 }
 async function waitForLiveSound(id) {
@@ -829,7 +905,7 @@ async function removeTemporaryWeatherSound(name,id) {
     if(result.result==="ok") console.log("Jarvis weather: temporary voice removed");
   } catch { console.warn("Jarvis weather: temporary voice cleanup failed"); }
 }
-async function processReply(question, pending, needsAck, weather, home, topicHint, news) {
+async function processReply(question, pending, needsAck, weather, home, topicHint, news, mem) {
   let scenario, stage = "scenario", weatherSound;
   const start = Date.now();
   try {
@@ -840,9 +916,10 @@ async function processReply(question, pending, needsAck, weather, home, topicHin
       const info=await userHomeInfo();
       scenario=scenarioIdFrom(info);
       stage="home";
+      if(home.type==="clear_context")await clearFullMemory(mem?.key);
       answer=fitAliceText(await answerHome(home,info));
     } else {
-      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather,topicHint,news)]);
+      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather,topicHint,news,mem)]);
       if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
       scenario=scenarioResult.value;
       stage="gemini";
@@ -865,6 +942,7 @@ async function processReply(question, pending, needsAck, weather, home, topicHin
     timing.processingMs=Date.now()-step;
     // Prepare the short phrase only until the paired user's state records its resource.
     if(needsAck) await ensureAck();
+    if(!weather&&!home&&!news)await saveMemoryJob(mem,pending,question,answer);
     stage = "launch";
     if(!validPending(pending)) throw new Error("EXPIRED");
     step=Date.now();
@@ -888,7 +966,7 @@ async function processReply(question, pending, needsAck, weather, home, topicHin
     }
   }
 }
-async function playPending(res, state) {
+async function playPending(res, state, accountMemoryKey) {
   const pending = state.jarvisPending;
   if (!validPending(pending)) return reply(res,"Нет нового готового ответа.",{jarvisPending:null});
   try {
@@ -896,6 +974,7 @@ async function playPending(res, state) {
     const matches = sounds.filter(s=>s.originalName === pending.name);
     if(matches.length === 1 && matches[0].isProcessed === true && !matches[0].error && /^[a-zA-Z0-9-]{10,100}$/.test(matches[0].id || "")) {
       console.log("Jarvis live playback: exact job audio selected",matches[0].id);
+      if(pending.memory===true&&accountMemoryKey&&memoryConfig())waitUntil(promoteMemoryJob(accountMemoryKey,pending,state.jarvisMemoryClearedAt));
       const ack = readyAck(sounds);
       const update = {jarvisPending:null};
       if (ack) update.jarvisAck = ack;
@@ -962,7 +1041,7 @@ export default async function handler(req,res) {
   if(isPlayback) {
     console.log("Jarvis live callback: paired",Boolean(paired),"pending",Boolean(state.jarvisPending));
     if(!paired) return reply(res,"Колонка не привязана.");
-    return playPending(res,state);
+    return playPending(res,state,memoryConfig()?memoryAccountKey(user,state.jarvisBinding.app):null);
   }
   // Existing recorded voice check and cloud diagnostic remain usable.
   if(/проверка|воспроизв[а-яё]*[\s\S]{0,80}тестов[а-яё]*\s+ответ/i.test(words)) return legacy(req,res);
@@ -976,7 +1055,10 @@ export default async function handler(req,res) {
   const weather=news?null:(weatherIntent(question,b.request?.nlu?.entities)||followWeatherIntent(question,state,at));
   const home=weather||news?null:homeIntent(question);
   const topicHint=weather||home||news?"":genericTopicContext(question,state,at);
-  const pending = {name:(weather||news?.type==="brief"?"jarvis-weather-":"jarvis-live-")+at+"-"+randomUUID().replace(/-/g,"")+".mp3",at};
+  const fullMemoryEnabled=Boolean(memoryConfig());
+  const following=!weather&&!home&&!news&&isFollowupQuestion(question)&&Boolean(safeTopic(question,b.request?.nlu?.entities));
+  const memory=fullMemoryEnabled?{key:memoryAccountKey(user,state.jarvisBinding.app),followup:following,barrier:state.jarvisMemoryBarrierAt||0,clearedAt:state.jarvisMemoryClearedAt||0,skip:Boolean(weather||home||news||!safeTopic(question,b.request?.nlu?.entities))}:null;
+  const pending = {name:(weather||news?.type==="brief"?"jarvis-weather-":"jarvis-live-")+at+"-"+randomUUID().replace(/-/g,"")+".mp3",at,...(memory&&!memory.skip?{memory:true}:{})};
   // Keep the invocation alive after the quick (<4.5s) skill acknowledgement.
   const fallbackAck=validSoundId(state.jarvisAck) ? state.jarvisAck : null;
   const fixed=fixedVoiceBank();
@@ -1009,12 +1091,17 @@ export default async function handler(req,res) {
   const update={jarvisPending:pending,jarvisLastQuestionAt:at};
   if(weather?.cities && weather?.days)update.jarvisWeatherContext={cities:weather.cities,days:weather.days,at};
   else if(state.jarvisWeatherContext)update.jarvisWeatherContext=null;
-  if(home||weather||news){
+  if(fullMemoryEnabled||home||weather||news){
     if(state.jarvisTopic)update.jarvisTopic=null;
   }else{
     const topic=topicHint||safeTopic(question,b.request?.nlu?.entities);
     if(topic)update.jarvisTopic={q:topic,at};
     else if(state.jarvisTopic)update.jarvisTopic=null;
+  }
+  if(fullMemoryEnabled&&!following)update.jarvisMemoryBarrierAt=at;
+  if(home?.type==="clear_context"){
+    update.jarvisMemoryClearedAt=at;
+    update.jarvisMemoryBarrierAt=at;
   }
   if(fixed.bank.length){
     if(state.jarvisAckBank)update.jarvisAckBank=null;
@@ -1027,7 +1114,7 @@ export default async function handler(req,res) {
   if(volumeTest)update.jarvisVolumeTestDone=true;
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
-  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home,topicHint,news)));
+  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home,topicHint,news,memory)));
   console.log("Jarvis live: job accepted");
   if(volumeTest)console.log("Jarvis volume test: selected");
   else if(selectedDay)console.log("Jarvis daytime: selected",selectedDay.i+1);
