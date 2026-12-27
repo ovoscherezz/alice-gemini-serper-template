@@ -306,6 +306,12 @@ function homeIntent(question) {
   // Help is intentionally checked before all action patterns; a question never changes a device.
   if(/^(?:как|какую команду|что сказать|напомни|подскажи)[а-я\s-]*?(?:елк[а-я]*|новогодн[а-я]* настроение)[а-я\s-]*$/.test(q))return {type:"help_tree"};
   if(/^(?:новая тема|начнем заново|начнем новую тему|сбрось контекст|забудь контекст|не запоминай это)$/.test(q))return {type:"clear_context"};
+  if(/^(?:режим коротких ответов|режим кратких ответов|отвечай коротко|отвечай кратко|режим лаконичности|без лишних слов)$/.test(q))return {type:"style",mode:"short"};
+  if(/^(?:режим подробных ответов|режим развернутых ответов|отвечай подробнее|отвечай развернуто|подробный режим)$/.test(q))return {type:"style",mode:"detailed"};
+  if(/^(?:обычный режим|верни обычный режим|стандартный режим|обычные ответы)$/.test(q))return {type:"style",mode:"normal"};
+  if(/^(?:самодиагностика|проверь свои системы|статус систем|проверь системы|диагностика систем|доложи статус систем)$/.test(q))return {type:"self_status"};
+  if(/^(?:поприветствуй гостей|поприветствуй гостя|поздоровайся с гостями|поздоровайся с гостем)$/.test(q))return {type:"guest"};
+  if(/^(?:доложи дату и время|какая сегодня дата|какая сейчас дата|какой сегодня день|доложи время|который час|сколько сейчас времени)$/.test(q))return {type:"clock",clockOnly:/^(?:доложи время|который час|сколько сейчас времени)$/.test(q)};
   if(/^(?:доложи |расскажи |проверь )?(?:обстановка дома|обстановку дома|сводка по дому|сводку по дому|что дома|как обстановка дома|состояние дома|отчет по дому)$/.test(q))return {type:"home_report"};
   if(/^(?:какая |скажи |какая сейчас )?температура (?:дома|в доме|в квартире|в спальне|спальни|в гостиной|гостиной|на кухне|кухни|на даче|дачи)$/.test(q))return {type:"home_temperature",room:q.split("температура ")[1]};
   if(/^(?:помощь|что ты умеешь|какие команды ты знаешь|какие команды|список команд|покажи команды|напомни команды)$/.test(q))return {type:"help_general"};
@@ -420,10 +426,26 @@ function homeReport(info,intent){
 }
 
 async function answerHome(intent,info) {
+  if(intent.type==="style"){
+    if(intent.mode==="short")return "Принято, сэр. Режим кратких ответов включён. Сэкономим ваше время и немного процессорных ресурсов.";
+    if(intent.mode==="detailed")return "Подробный режим активирован, сэр. Объяснять буду обстоятельнее, но без трёхтомных энциклопедий.";
+    return "Обычный режим восстановлен, сэр. Буду придерживаться золотой середины.";
+  }
+  if(intent.type==="self_status"){
+    const n=Array.isArray(info.devices)?info.devices.length:0;
+    return "Сэр, диагностика завершена. Связь с умным домом подтверждена, доступно устройств: "+n+". Ключи погоды и голоса "+(process.env.YANDEX_WEATHER_KEY&&process.env.FISH_API_KEY?"настроены":"требуют проверки")+". "+(memoryConfig()?"Кратковременная память включена.":"Контекст последней темы включён.")+" Остальные сервисы проверяю при обращении. Не буду рапортовать об успехе там, где данных пока нет.";
+  }
+  if(intent.type==="guest")return "Добро пожаловать. Я Джарвис, виртуальный ассистент этого дома. Могу рассказать о погоде, предложить интересную тему и помочь с задачами. Рад знакомству.";
+  if(intent.type==="clock"){
+    const date=new Date(),zone="Europe/Moscow";
+    const time=new Intl.DateTimeFormat("ru-RU",{timeZone:zone,hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(date);
+    const day=new Intl.DateTimeFormat("ru-RU",{timeZone:zone,weekday:"long",day:"numeric",month:"long",year:"numeric"}).format(date);
+    return intent.clockOnly?"Сэр, московское время "+time+".":"Сэр, сегодня "+day+". Московское время "+time+".";
+  }
   if(intent.type==="home_report"||intent.type==="home_temperature")return homeReport(info,intent);
   if(intent.type==="clear_context")return "Принято, сэр. Начинаем с чистого листа. Предыдущий контекст больше не использую.";
   if(intent.type==="help_tree") return "Сэр, чтобы зажечь ёлку, скажите: запусти новогоднее настроение. Чтобы погасить, скажите: праздник окончен. Также работают фразы: новогоднее настроение включаем и новогоднее настроение выключаем.";
-  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы и понимаю некоторые уточнения. Погодная сводка — погода в Балашихе и Москве. Утренний брифинг — погода и свежие заголовки новостей. Можно отдельно попросить новости мира или технологии. Для умного дома: обстановка дома, список устройств или состояние освещения. Для ёлки: запусти новогоднее настроение, а выключить — праздник окончен. Скажите новая тема, чтобы начать разговор заново.";
+  if(intent.type==="help_general") return "Сэр, я отвечаю на вопросы и понимаю некоторые уточнения. Погодная сводка — погода в Балашихе и Москве. Утренний брифинг — погода и свежие заголовки новостей. Можно отдельно попросить новости мира или технологии. Для умного дома: обстановка дома, список устройств или состояние освещения. Для ёлки: запусти новогоднее настроение, а выключить — праздник окончен. Скажите новая тема, чтобы начать разговор заново. Можно включить режим кратких или подробных ответов, а командой самодиагностика проверить доступные системы.";
   if(intent.type==="inventory") return homeInventory(info);
   if(intent.type==="scenes"){
     const scenes=(Array.isArray(info.scenarios)?info.scenarios:[]).filter(s=>s.is_active===true && s.name!==SCENARIO && s.name!=="Тест Джарвиса").map(s=>cleanName(s.name)).filter(Boolean);
@@ -859,11 +881,13 @@ async function answerNews(intent) {
   }
 }
 
-async function answerQuestion(question,weather,topicHint,news,mem) {
+async function answerQuestion(question,weather,topicHint,news,mem,style) {
   if(news)return answerNews(news);
   if(weather) return answerWeather(weather);
   const history=await readFullMemory(mem,Date.now());
-  const input=!history&&topicHint?"Предыдущая тема разговора: "+topicHint+". Новый вопрос пользователя: "+question+". Ответь на уточнение, если оно относится к прошлой теме; если нет, не навязывай контекст. Не утверждай, что помнишь предыдущий ответ дословно.":question;
+  let input=!history&&topicHint?"Предыдущая тема разговора: "+topicHint+". Новый вопрос пользователя: "+question+". Ответь на уточнение, если оно относится к прошлой теме; если нет, не навязывай контекст. Не утверждай, что помнишь предыдущий ответ дословно.":question;
+  if(style==="short")input+="\nПредпочтение этой беседы: дай очень короткий, прямой ответ, обычно одно предложение.";
+  if(style==="detailed")input+="\nПредпочтение этой беседы: объясни обстоятельнее, с одним полезным примером, но не больше пяти предложений.";
   let search = "";
   if (isSearchIntent(question) && process.env.SERPER_API_KEY) {
     search = await searchWeb(question,800).catch(()=> "");
@@ -905,7 +929,7 @@ async function removeTemporaryWeatherSound(name,id) {
     if(result.result==="ok") console.log("Jarvis weather: temporary voice removed");
   } catch { console.warn("Jarvis weather: temporary voice cleanup failed"); }
 }
-async function processReply(question, pending, needsAck, weather, home, topicHint, news, mem) {
+async function processReply(question, pending, needsAck, weather, home, topicHint, news, mem, style) {
   let scenario, stage = "scenario", weatherSound;
   const start = Date.now();
   try {
@@ -919,7 +943,7 @@ async function processReply(question, pending, needsAck, weather, home, topicHin
       if(home.type==="clear_context")await clearFullMemory(mem?.key);
       answer=fitAliceText(await answerHome(home,info));
     } else {
-      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather,topicHint,news,mem)]);
+      const [scenarioResult,answerResult] = await Promise.allSettled([scenarioId(),answerQuestion(question,weather,topicHint,news,mem,style)]);
       if(scenarioResult.status !== "fulfilled") throw scenarioResult.reason;
       scenario=scenarioResult.value;
       stage="gemini";
@@ -1088,17 +1112,22 @@ export default async function handler(req,res) {
   const selectedWelcome=returning&&!volumeTest&&!selectedDay ? (welcome.find(x=>x.i>lastWelcome) || welcome[0]) : null;
   const selected=selectedDay||selectedWelcome||volumeTest ? null : (bank.find(x=>x.i>last) || bank[0]);
   const ack=volumeTest?.id || selectedDay?.id || selectedWelcome?.id || selected?.id || fallbackAck;
+  const style=Number.isFinite(state.jarvisStyle?.until)&&state.jarvisStyle.until>at&&["short","detailed"].includes(state.jarvisStyle.mode)?state.jarvisStyle.mode:"normal";
   const update={jarvisPending:pending,jarvisLastQuestionAt:at};
+  if(home?.type==="style")update.jarvisStyle=home.mode==="normal"?null:{mode:home.mode,until:at+30*60*1000};
+  else if(state.jarvisStyle&&style==="normal")update.jarvisStyle=null;
+  const keepContext=home?.type==="style";
   if(weather?.cities && weather?.days)update.jarvisWeatherContext={cities:weather.cities,days:weather.days,at};
-  else if(state.jarvisWeatherContext)update.jarvisWeatherContext=null;
-  if(fullMemoryEnabled||home||weather||news){
+  else if(state.jarvisWeatherContext&&!keepContext)update.jarvisWeatherContext=null;
+  if(keepContext){ /* changing speaking style does not erase the existing topic */ }
+  else if(fullMemoryEnabled||home||weather||news){
     if(state.jarvisTopic)update.jarvisTopic=null;
   }else{
     const topic=topicHint||safeTopic(question,b.request?.nlu?.entities);
     if(topic)update.jarvisTopic={q:topic,at};
     else if(state.jarvisTopic)update.jarvisTopic=null;
   }
-  if(fullMemoryEnabled&&!following)update.jarvisMemoryBarrierAt=at;
+  if(fullMemoryEnabled&&!following&&!keepContext)update.jarvisMemoryBarrierAt=at;
   if(home?.type==="clear_context"){
     update.jarvisMemoryClearedAt=at;
     update.jarvisMemoryBarrierAt=at;
@@ -1114,7 +1143,7 @@ export default async function handler(req,res) {
   if(volumeTest)update.jarvisVolumeTestDone=true;
   if(selectedWelcome) update.jarvisWelcomeCursor=selectedWelcome.i;
   if(selected) update.jarvisAckCursor=selected.i;
-  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home,topicHint,news,memory)));
+  waitUntil(new Promise(r=>setTimeout(r,600)).then(()=>processReply(question,pending,!ack,weather,home,topicHint,news,memory,style)));
   console.log("Jarvis live: job accepted");
   if(volumeTest)console.log("Jarvis volume test: selected");
   else if(selectedDay)console.log("Jarvis daytime: selected",selectedDay.i+1);
